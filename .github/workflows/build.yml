@@ -22,230 +22,99 @@ on:
         default: false
 
 permissions:
-  contents: write
-
-env:
-  # No debug info in CI's test builds: smaller caches, faster links.
-  CARGO_PROFILE_DEV_DEBUG: "0"
+  contents: read
 
 jobs:
-  build:
-    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
+  # Looks for a successful PR check run from this repo that built exactly this
+  # tree on all three OS. Found → the jobs below reuse its artifacts; not found
+  # → build. A manual run never looks (it always builds what was asked for).
+  find-build:
     runs-on: ubuntu-latest
-    # Hosted Ubuntu images lack libadwaita >= 1.6 and VapourSynth headers;
-    # Arch has current GTK/libadwaita/FFmpeg/libplacebo and matches the
-    # development machine.
-    container: archlinux:latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }}
+      run-id: ${{ steps.lookup.outputs.run-id }}
     steps:
-      - name: Install system dependencies
-        run: |
-          pacman -Syu --noconfirm --needed \
-            base-devel git rust meson ninja pkgconf curl file patchelf \
-            gtk4 libadwaita ffmpeg libplacebo libass vapoursynth zimg lcms2 uchardet \
-            wayland wayland-protocols libxkbcommon libxpresent libxss libxv libxrandr \
-            libdrm mesa vulkan-headers vulkan-icd-loader libva libvdpau libdisplay-info \
-            pipewire libpulse alsa-lib systemd-libs desktop-file-utils \
-            xorg-server-xvfb xorg-xauth strace nss-mdns
-
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      # Keyed on dependencies, not the app's own version, so a release
-      # doesn't re-upload the cache; only dependency builds are kept.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: pr-check   # the PR check restores this cache
-
-      # libmpv links these by soname; a cached build against older ones breaks packaging.
-      - name: libmpv dependency versions
-        id: mpvdeps
-        run: echo "hash=$(pacman -Q ffmpeg libplacebo libass | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache libmpv
-        uses: actions/cache@v6
-        with:
-          path: |
-            third_party/mpv-src
-            third_party/mpv-build
-            third_party/mpv-prefix
-          key: libmpv-${{ hashFiles('scripts/build-libmpv.sh') }}-${{ steps.mpvdeps.outputs.hash }}
-
-      - name: Build libmpv
-        run: scripts/build-libmpv.sh
-
-      - name: Format
-        if: ${{ !inputs.quick }}
-        run: cargo fmt -- --check
-
-      - name: Clippy
-        if: ${{ !inputs.quick }}
-        run: cargo clippy --release --all-targets --locked -- -D warnings
-
-      - name: Test
-        if: ${{ !inputs.quick }}
-        run: cargo test --release --locked
-
-      - name: Build release binary
+      - id: tree
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - id: lookup
+        name: Find a reusable PR build
+        if: github.event_name == 'push'   # workflow_dispatch always builds
+        continue-on-error: true           # any API trouble → fall back to building
         env:
-          EMBYCLIENTPLUS_PORTABLE: "1"
-        run: cargo build --release --locked
-
-      - name: Resolve version
-        id: version
-        run: echo "version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_OUTPUT"
-
-      - name: Release notes
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ steps.tree.outputs.tree }}
+          NEEDED: build-linux build-windows build-macos   # space-separated artifact prefixes the release needs
         run: |
-          version="${{ steps.version.outputs.version }}"
-          # The version's section plus anything still under [Unreleased]: a
-          # push without a version bump replaces this version's binaries,
-          # so its notes are refreshed with those changes too.
-          scripts/release-notes.sh "$version" > release-notes.md
-          if ! grep -q '[^[:space:]]' release-notes.md; then
-            git config --global --add safe.directory "$GITHUB_WORKSPACE"
-            previous="$(git describe --tags --abbrev=0 2>/dev/null || true)"
-            {
-              echo "No CHANGELOG.md section for $version; commits since ${previous:-the beginning}:"
-              echo ""
-              git log --pretty='- %s' ${previous:+"$previous"..HEAD}
-            } > release-notes.md
-          fi
-          {
-            echo ""
-            echo "---"
-            echo "[Full changelog](${{ github.server_url }}/${{ github.repository }}/blob/main/CHANGELOG.md)"
-          } >> release-notes.md
+          repo="repos/$GITHUB_REPOSITORY"
+          first="${NEEDED%% *}"
+          # Same-repo runs only: a fork PR's run lives in this repo but runs the
+          # fork's workflow file, so it could upload any artifact name.
+          runs=$(gh api "$repo/actions/artifacts?name=$first-$TREE&per_page=100" --jq \
+            '[.artifacts[] | select(.expired == false and .workflow_run.head_repository_id == .workflow_run.repository_id) | .workflow_run.id] | unique | reverse | .[]')
+          for id in $runs; do
+            ok=$(gh api "$repo/actions/runs/$id" --jq \
+              '.event == "pull_request" and .conclusion == "success" and (.path | startswith(".github/workflows/pr-check.yml")) and .head_repository.full_name == .repository.full_name')
+            [ "$ok" = true ] || continue
+            have=$(gh api "$repo/actions/runs/$id/artifacts?per_page=100" --jq '[.artifacts[] | select(.expired == false) | .name]')
+            complete=true
+            for n in $NEEDED; do
+              jq -e --arg n "$n-$TREE" 'any(.[]; . == $n)' <<<"$have" >/dev/null || complete=false
+            done
+            if [ "$complete" = true ]; then
+              echo "::notice::Reusing build from run $id ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id), tree $TREE"
+              echo "run-id=$id" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::notice::No reusable PR build for tree $TREE; building"
 
-      - name: Package
-        run: |
-          packaging/package.sh
-          cp release-notes.md dist/
+  # The fallback build (base moved, direct push, expired PR run) and manual
+  # runs; also saves the caches PRs only restore.
+  build:
+    needs: find-build
+    if: needs.find-build.outputs.run-id == ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-build.yml
+    with:
+      platform: ${{ inputs.platform || 'all' }}
+      quick: ${{ inputs.quick || false }}
+      save-cache: true
 
-      # The pinned quick-sharun (packaging/appimage/quick-sharun.pin) for the
-      # compat AppImage; the pin file is the cache key.
-      - name: Cache quick-sharun
-        uses: actions/cache@v6
-        with:
-          path: packaging/tools/quick-sharun-*.sh
-          key: quick-sharun-${{ hashFiles('packaging/appimage/quick-sharun.pin') }}
-
-      # Same binary and libmpv as the main AppImage, packed with its own
-      # glibc for old distros. Its own step and allowed to fail: without it
-      # the release simply goes out without the compat file (see compat-test
-      # and the release job).
-      - name: Compat AppImage
-        id: compat
-        continue-on-error: true
-        run: packaging/appimage/make-compat-appimage.sh
-
-      - name: Compat AppImage failed
-        if: steps.compat.outcome == 'failure'
-        run: echo "::warning::the compat AppImage failed to build; the release goes out without it"
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: linux
-          path: |
-            dist/*-linux-x86_64.tar.gz
-            dist/*.AppImage
-            dist/*-steam-library.zip
-            dist/release-notes.md
-
-  windows:
-    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: msys2 {0}
-    steps:
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          # Full package update (~2 min): without it the runner image's old
-          # package list pins mpv (0.41 while MSYS2 had 0.42).
-          update: true
-          # MSYS2's mpv is built with vapoursynth, so no libmpv of our own.
-          pacboy: >-
-            rust:p pkgconf:p gcc:p gtk4:p libadwaita:p mpv:p
-            gdk-pixbuf2:p librsvg:p ntldd:p adwaita-icon-theme:p hicolor-icon-theme:p
-          install: zip
-
-      - uses: actions/checkout@v7
-
-      # MSYS2's cargo would use MSYS2's home, which the cache doesn't see.
-      - name: Point cargo's home at the cache
-        shell: pwsh
-        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo-home" >> $env:GITHUB_ENV'
-
-      # rustc/cargo queries go through MSYS2, whose Rust is the one building.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cmd-format: msys2 -c "{0}"
-
-      - name: Clippy
-        if: ${{ !inputs.quick }}
-        run: cargo clippy --release --all-targets --locked -- -D warnings
-
-      - name: Test
-        if: ${{ !inputs.quick }}
-        run: cargo test --release --locked
-
-      - name: Build release binary
-        run: cargo build --release --locked
-
-      - name: Package
-        run: packaging/package-windows.sh
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: windows
-          path: dist/*-windows-x86_64.zip
-
-  macos:
-    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
-    # macos-14 is retired: jobs on it are cancelled before they start
-    # ("The configuration 'macos-14-arm64-us-default' is not supported").
-    runs-on: macos-15
-    steps:
-      - name: Install dependencies
-        # Homebrew's mpv is built with vapoursynth, so no libmpv of our own;
-        # bash 5 for the packaging script (macOS ships 3.2). `brew update`
-        # first: the runner image's formulae pin old versions (mpv 0.41).
-        run: |
-          brew update
-          brew install rust pkgconf gtk4 libadwaita adwaita-icon-theme hicolor-icon-theme mpv librsvg bash
-
-      - uses: actions/checkout@v7
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Clippy
-        if: ${{ !inputs.quick }}
-        run: LIBRARY_PATH="$(brew --prefix)/lib" cargo clippy --release --all-targets --locked -- -D warnings
-
-      - name: Test
-        if: ${{ !inputs.quick }}
-        run: LIBRARY_PATH="$(brew --prefix)/lib" cargo test --release --locked
-
-      - name: Build release binary
-        run: LIBRARY_PATH="$(brew --prefix)/lib" cargo build --release --locked
-
-      - name: Package
-        run: packaging/package-macos.sh
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: macos
-          path: dist/*-macos-arm64.zip
+  # PRs only restore main's caches. When main reused a PR build it compiled
+  # nothing, so refresh the caches here, but only the ones whose key is missing
+  # (Cargo.lock / toolchain / libmpv inputs changed). Not needed by release.
+  warm-cache:
+    needs: find-build
+    if: needs.find-build.outputs.run-id != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-build.yml
+    with:
+      save-cache: true
+      upload: false
+      skip-if-cached: true
 
   # Runs the compat AppImage on old distros (docker on the hosted runner).
   # Never blocks the release: if any image fails, the release job drops the
   # compat file and publishes the rest.
+  # Runs when the Linux build exists: reused from the PR run, or built by this
+  # run (a manual run only if it built Linux).
   compat-test:
-    needs: build
-    if: needs.build.result == 'success'
+    needs: [find-build, build]
+    if: >-
+      ${{ !cancelled() && needs.find-build.result == 'success' &&
+          (needs.find-build.outputs.run-id != '' ||
+           (needs.build.result == 'success' &&
+            (github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'))) }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -254,15 +123,32 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v8
+      - name: Download the PR build
+        if: needs.find-build.outputs.run-id != ''
+        uses: actions/download-artifact@v8
         with:
-          name: linux
-          path: artifacts
+          name: build-linux-${{ needs.find-build.outputs.tree }}
+          path: download
+          run-id: ${{ needs.find-build.outputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Download this run's build
+        if: needs.find-build.outputs.run-id == ''
+        uses: actions/download-artifact@v8
+        with:
+          name: build-linux-${{ needs.find-build.outputs.tree }}
+          path: download
+
+      # The tar keeps the AppImages' exec bit.
+      - name: Unpack
+        run: |
+          mkdir artifacts
+          tar -xf download/build-linux.tar -C artifacts
 
       - name: Find the compat AppImage
         id: find
         run: |
-          file="$(ls artifacts/*-x86_64-compat.AppImage 2>/dev/null | head -n 1 || true)"
+          file="$(find artifacts -name '*-x86_64-compat.AppImage' 2>/dev/null | head -n 1 || true)"
           if [ -z "$file" ]; then
             echo "::warning::no compat AppImage in the build; nothing to test"
           fi
@@ -284,13 +170,20 @@ jobs:
           done
 
   # Runs every Linux package on four common distros (docker on the hosted
-  # runner), alongside the Windows/macOS builds: each plays the smoke test or,
+  # runner): each plays the smoke test or,
   # where the distro's glibc is too old, shows the launcher's compat hint.
-  # Never blocks the release (it only warns).
+  # Never blocks the release (it only warns). Same condition as compat-test.
   distro-test:
-    needs: build
-    if: needs.build.result == 'success'
+    needs: [find-build, build]
+    if: >-
+      ${{ !cancelled() && needs.find-build.result == 'success' &&
+          (needs.find-build.outputs.run-id != '' ||
+           (needs.build.result == 'success' &&
+            (github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'))) }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -298,10 +191,27 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v8
+      - name: Download the PR build
+        if: needs.find-build.outputs.run-id != ''
+        uses: actions/download-artifact@v8
         with:
-          name: linux
-          path: artifacts
+          name: build-linux-${{ needs.find-build.outputs.tree }}
+          path: download
+          run-id: ${{ needs.find-build.outputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Download this run's build
+        if: needs.find-build.outputs.run-id == ''
+        uses: actions/download-artifact@v8
+        with:
+          name: build-linux-${{ needs.find-build.outputs.tree }}
+          path: download
+
+      # The tar keeps the AppImages' exec bit.
+      - name: Unpack
+        run: |
+          mkdir artifacts
+          tar -xf download/build-linux.tar -C artifacts
 
       - name: Test on ${{ matrix.image }}
         env:
@@ -318,26 +228,28 @@ jobs:
           done
 
   release:
-    needs: [build, windows, macos, compat-test, distro-test]
+    needs: [find-build, build, compat-test, distro-test]
     # Only full runs on main publish (a push, or a manual run of everything,
     # checked); a run on any other branch (e.g. testing CI on dev) only builds.
-    # compat-test may fail (or be skipped) without stopping the release, so
-    # the other jobs are checked by hand.
+    # The build counts as done when it succeeded or was skipped because a PR
+    # build was reused. compat-test may fail (or be skipped) without stopping
+    # the release, so the other jobs are checked by hand.
     if: >-
       ${{ !cancelled()
       && github.ref == 'refs/heads/main'
-      && needs.build.result == 'success'
-      && needs.windows.result == 'success'
-      && needs.macos.result == 'success'
+      && needs.find-build.result == 'success'
+      && (needs.build.result == 'success' ||
+          (needs.build.result == 'skipped' && needs.find-build.outputs.run-id != ''))
       && (github.event_name == 'push' || (inputs.platform == 'all' && !inputs.quick)) }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
     steps:
+      # Full history: the release notes' fallback lists commits since the last tag.
       - uses: actions/checkout@v7
-
-      - uses: actions/download-artifact@v8
         with:
-          path: artifacts
-          merge-multiple: true
+          fetch-depth: 0
 
       - name: Distro test result
         if: needs.distro-test.result != 'success'
@@ -359,6 +271,60 @@ jobs:
           else
             echo "released=false" >> "$GITHUB_OUTPUT"
           fi
+
+      # All three OS builds, from the PR run or from this run.
+      - name: Download the PR build
+        if: steps.gate.outputs.released == 'false' && needs.find-build.outputs.run-id != ''
+        uses: actions/download-artifact@v8
+        with:
+          pattern: build-*-${{ needs.find-build.outputs.tree }}
+          merge-multiple: true
+          path: download
+          run-id: ${{ needs.find-build.outputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Download this run's build
+        if: steps.gate.outputs.released == 'false' && needs.find-build.outputs.run-id == ''
+        uses: actions/download-artifact@v8
+        with:
+          pattern: build-*-${{ needs.find-build.outputs.tree }}
+          merge-multiple: true
+          path: download
+
+      # The tars keep the AppImages' exec bit.
+      - name: Unpack and check the packages are there
+        if: steps.gate.outputs.released == 'false'
+        run: |
+          mkdir artifacts
+          for os in linux windows macos; do
+            test -f "download/build-$os.tar"
+            tar -xf "download/build-$os.tar" -C artifacts
+          done
+          for pattern in '*-linux-x86_64.tar.gz' '*.AppImage' '*-steam-library.zip' '*-windows-x86_64.zip' '*-macos-arm64.zip'; do
+            test -n "$(compgen -G "artifacts/$pattern")" || { echo "missing $pattern"; exit 1; }
+          done
+
+      - name: Release notes
+        if: steps.gate.outputs.released == 'false'
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          # The version's section plus anything still under [Unreleased]: a
+          # push without a version bump replaces this version's binaries,
+          # so its notes are refreshed with those changes too.
+          scripts/release-notes.sh "$version" > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            previous="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+            {
+              echo "No CHANGELOG.md section for $version; commits since ${previous:-the beginning}:"
+              echo ""
+              git log --pretty='- %s' ${previous:+"$previous"..HEAD}
+            } > release-notes.md
+          fi
+          {
+            echo ""
+            echo "---"
+            echo "[Full changelog](${{ github.server_url }}/${{ github.repository }}/blob/main/CHANGELOG.md)"
+          } >> release-notes.md
 
       # The compat AppImage ships only when it was built and passed on every
       # old distro; otherwise it is dropped, also from a draft an earlier
@@ -395,7 +361,7 @@ jobs:
           draft: true
           tag_name: ${{ steps.version.outputs.version }}
           name: ${{ steps.version.outputs.version }}
-          body_path: artifacts/release-notes.md
+          body_path: release-notes.md
           files: |
             artifacts/*-linux-x86_64.tar.gz
             artifacts/*.AppImage
