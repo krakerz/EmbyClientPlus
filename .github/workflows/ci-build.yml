@@ -1,0 +1,372 @@
+name: CI build
+# Called by pr-check.yml (every PR push) and build.yml (fallback build and cache
+# warm-up on main): one definition, so a PR builds exactly what a release ships.
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: Platform to build (linux, windows, macos or all)
+        type: string
+        default: all
+      quick:
+        description: Quick build (skip format, clippy and tests)
+        type: boolean
+        default: false
+      save-cache:
+        description: Save the dependency caches (main only; PRs never save)
+        type: boolean
+        default: false
+      upload:
+        description: Upload the unsigned packages as build-<os>-<tree>
+        type: boolean
+        default: true
+      skip-if-cached:
+        description: Probe the cache keys first and skip an OS's build on a hit (cache warm-up)
+        type: boolean
+        default: false
+
+env:
+  # No debug info in CI's test builds: smaller caches, faster links. Also part
+  # of rust-cache's key, so the probe jobs inherit it to match the build jobs.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  # Cache warm-up probes: one per OS, each checks the cache keys of its build
+  # job lookup-only. They install only what the keys depend on (the toolchain
+  # and, on Linux, the libmpv dependency versions), and must use the same
+  # rust-cache inputs as the build jobs below.
+  probe-linux:
+    if: inputs.skip-if-cached && (inputs.platform == 'all' || inputs.platform == 'linux')
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    outputs:
+      cache-hit: ${{ steps.result.outputs.hit }}
+    steps:
+      - name: Install what the cache keys need
+        run: pacman -Syu --noconfirm --needed rust ffmpeg libplacebo libass
+
+      - uses: actions/checkout@v7
+
+      - id: rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pr-check
+          lookup-only: true
+          save-if: false
+
+      - name: libmpv dependency versions
+        id: mpvdeps
+        run: echo "hash=$(pacman -Q ffmpeg libplacebo libass | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - id: mpv
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            third_party/mpv-src
+            third_party/mpv-build
+            third_party/mpv-prefix
+          key: libmpv-${{ hashFiles('scripts/build-libmpv.sh') }}-${{ steps.mpvdeps.outputs.hash }}
+          lookup-only: true
+
+      # A hit needs both caches; a miss in either rebuilds (and saves) here.
+      - id: result
+        run: echo "hit=${{ steps.rust.outputs.cache-hit == 'true' && steps.mpv.outputs.cache-hit == 'true' }}" >> "$GITHUB_OUTPUT"
+
+  probe-windows:
+    if: inputs.skip-if-cached && (inputs.platform == 'all' || inputs.platform == 'windows')
+    runs-on: windows-latest
+    outputs:
+      cache-hit: ${{ steps.cache.outputs.cache-hit }}
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          pacboy: rust:p
+
+      - uses: actions/checkout@v7
+
+      - name: Point cargo's home at the cache
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo-home" >> $env:GITHUB_ENV'
+
+      # same rust-cache inputs as the windows job below
+      - id: cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows
+          cmd-format: msys2 -c "{0}"
+          lookup-only: true
+          save-if: false
+
+  probe-macos:
+    if: inputs.skip-if-cached && (inputs.platform == 'all' || inputs.platform == 'macos')
+    runs-on: macos-15
+    outputs:
+      cache-hit: ${{ steps.cache.outputs.cache-hit }}
+    steps:
+      - name: Install the toolchain
+        run: |
+          brew update
+          brew install rust
+
+      - uses: actions/checkout@v7
+
+      # same rust-cache inputs as the macos job below
+      - id: cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos
+          lookup-only: true
+          save-if: false
+
+  linux:
+    needs: probe-linux
+    # runs when the probe is skipped (normal builds) or missed
+    if: ${{ !cancelled() && (inputs.platform == 'all' || inputs.platform == 'linux') && needs.probe-linux.outputs.cache-hit != 'true' }}
+    runs-on: ubuntu-latest
+    # Hosted Ubuntu images lack libadwaita >= 1.6 and VapourSynth headers;
+    # Arch has current GTK/libadwaita/FFmpeg/libplacebo and matches the
+    # development machine.
+    container: archlinux:latest
+    steps:
+      - name: Install system dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git rust meson ninja pkgconf curl file patchelf \
+            gtk4 libadwaita ffmpeg libplacebo libass vapoursynth zimg lcms2 uchardet \
+            wayland wayland-protocols libxkbcommon libxpresent libxss libxv libxrandr \
+            libdrm mesa vulkan-headers vulkan-icd-loader libva libvdpau libdisplay-info \
+            pipewire libpulse alsa-lib systemd-libs desktop-file-utils \
+            xorg-server-xvfb xorg-xauth strace nss-mdns
+
+      - uses: actions/checkout@v7
+
+      # Keyed on dependencies, not the app's own version, so a release
+      # doesn't re-upload the cache; only dependency builds are kept.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pr-check
+          save-if: ${{ inputs.save-cache }}
+
+      # libmpv links these by soname; a cached build against older ones breaks packaging.
+      - name: libmpv dependency versions
+        id: mpvdeps
+        run: echo "hash=$(pacman -Q ffmpeg libplacebo libass | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      # Restore always, save only from main's builds (PRs never write caches).
+      - name: Cache libmpv
+        id: mpv
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            third_party/mpv-src
+            third_party/mpv-build
+            third_party/mpv-prefix
+          key: libmpv-${{ hashFiles('scripts/build-libmpv.sh') }}-${{ steps.mpvdeps.outputs.hash }}
+
+      - name: Build libmpv
+        run: scripts/build-libmpv.sh
+
+      - name: Save libmpv cache
+        if: inputs.save-cache && steps.mpv.outputs.cache-hit != 'true'
+        continue-on-error: true   # a failed cache save never fails the build
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            third_party/mpv-src
+            third_party/mpv-build
+            third_party/mpv-prefix
+          key: libmpv-${{ hashFiles('scripts/build-libmpv.sh') }}-${{ steps.mpvdeps.outputs.hash }}
+
+      - name: Format
+        if: ${{ !inputs.quick }}
+        run: cargo fmt -- --check
+
+      - name: Clippy
+        if: ${{ !inputs.quick }}
+        run: cargo clippy --release --all-targets --locked -- -D warnings
+
+      - name: Test
+        if: ${{ !inputs.quick }}
+        run: cargo test --release --locked
+
+      - name: Build release binary
+        env:
+          EMBYCLIENTPLUS_PORTABLE: "1"
+        run: cargo build --release --locked
+
+      - name: Package
+        run: packaging/package.sh
+
+      # The pinned quick-sharun (packaging/appimage/quick-sharun.pin) for the
+      # compat AppImage; the pin file is the cache key.
+      - name: Cache quick-sharun
+        id: sharun
+        uses: actions/cache/restore@v6
+        with:
+          path: packaging/tools/quick-sharun-*.sh
+          key: quick-sharun-${{ hashFiles('packaging/appimage/quick-sharun.pin') }}
+
+      # Same binary and libmpv as the main AppImage, packed with its own
+      # glibc for old distros. Its own step and allowed to fail: without it
+      # the release simply goes out without the compat file (see compat-test
+      # and the release job).
+      - name: Compat AppImage
+        id: compat
+        continue-on-error: true
+        run: packaging/appimage/make-compat-appimage.sh
+
+      - name: Compat AppImage failed
+        if: steps.compat.outcome == 'failure'
+        run: echo "::warning::the compat AppImage failed to build; the release goes out without it"
+
+      - name: Save quick-sharun cache
+        if: inputs.save-cache && steps.sharun.outputs.cache-hit != 'true'
+        continue-on-error: true   # nothing to save when the compat build failed early
+        uses: actions/cache/save@v6
+        with:
+          path: packaging/tools/quick-sharun-*.sh
+          key: quick-sharun-${{ hashFiles('packaging/appimage/quick-sharun.pin') }}
+
+      # One tar per OS: artifact zips strip file modes, a tar keeps the
+      # AppImage's exec bit. Released by build.yml, which needs the tree to
+      # find this run's artifacts.
+      - name: Bundle the packages
+        id: bundle
+        if: inputs.upload
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          cd dist
+          tar -cf ../build-linux.tar ./*-linux-x86_64.tar.gz ./*.AppImage ./*-steam-library.zip
+
+      - if: inputs.upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-linux-${{ steps.bundle.outputs.tree }}
+          path: build-linux.tar
+          retention-days: 7
+          if-no-files-found: error
+
+  windows:
+    needs: probe-windows
+    if: ${{ !cancelled() && (inputs.platform == 'all' || inputs.platform == 'windows') && needs.probe-windows.outputs.cache-hit != 'true' }}
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          # Full package update (~2 min): without it the runner image's old
+          # package list pins mpv (0.41 while MSYS2 had 0.42).
+          update: true
+          # MSYS2's mpv is built with vapoursynth, so no libmpv of our own.
+          pacboy: >-
+            rust:p pkgconf:p gcc:p gtk4:p libadwaita:p mpv:p
+            gdk-pixbuf2:p librsvg:p ntldd:p adwaita-icon-theme:p hicolor-icon-theme:p
+          install: zip
+
+      - uses: actions/checkout@v7
+
+      # MSYS2's cargo would use MSYS2's home, which the cache doesn't see.
+      - name: Point cargo's home at the cache
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo-home" >> $env:GITHUB_ENV'
+
+      # rustc/cargo queries go through MSYS2, whose Rust is the one building.
+      # The explicit shared-key (= this job's id) is what the key was while it
+      # was implicit, and lets probe-windows compute the same key.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows
+          cmd-format: msys2 -c "{0}"
+          save-if: ${{ inputs.save-cache }}
+
+      - name: Clippy
+        if: ${{ !inputs.quick }}
+        run: cargo clippy --release --all-targets --locked -- -D warnings
+
+      - name: Test
+        if: ${{ !inputs.quick }}
+        run: cargo test --release --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package
+        run: packaging/package-windows.sh
+
+      # Git for Windows' bash (git and tar on PATH; the MSYS2 shell has no git).
+      - name: Bundle the package
+        id: bundle
+        if: inputs.upload
+        shell: bash
+        run: |
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          cd dist
+          tar -cf ../build-windows.tar ./*-windows-x86_64.zip
+
+      - if: inputs.upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-windows-${{ steps.bundle.outputs.tree }}
+          path: build-windows.tar
+          retention-days: 7
+          if-no-files-found: error
+
+  macos:
+    needs: probe-macos
+    if: ${{ !cancelled() && (inputs.platform == 'all' || inputs.platform == 'macos') && needs.probe-macos.outputs.cache-hit != 'true' }}
+    # macos-14 is retired: jobs on it are cancelled before they start
+    # ("The configuration 'macos-14-arm64-us-default' is not supported").
+    runs-on: macos-15
+    steps:
+      - name: Install dependencies
+        # Homebrew's mpv is built with vapoursynth, so no libmpv of our own;
+        # bash 5 for the packaging script (macOS ships 3.2). `brew update`
+        # first: the runner image's formulae pin old versions (mpv 0.41).
+        run: |
+          brew update
+          brew install rust pkgconf gtk4 libadwaita adwaita-icon-theme hicolor-icon-theme mpv librsvg bash
+
+      - uses: actions/checkout@v7
+
+      # The explicit shared-key (= this job's id) is what the key was while it
+      # was implicit, and lets probe-macos compute the same key.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos
+          save-if: ${{ inputs.save-cache }}
+
+      - name: Clippy
+        if: ${{ !inputs.quick }}
+        run: LIBRARY_PATH="$(brew --prefix)/lib" cargo clippy --release --all-targets --locked -- -D warnings
+
+      - name: Test
+        if: ${{ !inputs.quick }}
+        run: LIBRARY_PATH="$(brew --prefix)/lib" cargo test --release --locked
+
+      - name: Build release binary
+        run: LIBRARY_PATH="$(brew --prefix)/lib" cargo build --release --locked
+
+      - name: Package
+        run: packaging/package-macos.sh
+
+      - name: Bundle the package
+        id: bundle
+        if: inputs.upload
+        run: |
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          cd dist
+          tar -cf ../build-macos.tar ./*-macos-arm64.zip
+
+      - if: inputs.upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-macos-${{ steps.bundle.outputs.tree }}
+          path: build-macos.tar
+          retention-days: 7
+          if-no-files-found: error
