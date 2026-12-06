@@ -24,7 +24,7 @@ use super::{
     is_network, kitsu, mal, mapping, tokens, trakt,
 };
 use crate::config::Settings;
-use crate::db::{Db, LibraryScope, QueuedUpdate, TraktState};
+use crate::db::{Db, LibraryScope, PlayedRow, QueuedUpdate, TraktState};
 use crate::emby::models::BaseItem;
 
 mod library;
@@ -391,26 +391,31 @@ impl Tracker {
                         action: ScrobbleAction::Stop,
                         progress,
                     };
-                    let Err(e) = self.service(ServiceId::Trakt).update(&update).await else {
-                        self.mark_library(
-                            std::slice::from_ref(&item_id),
-                            Some(TraktState::OnTrakt),
-                        );
-                        if let Some((series_id, upto)) = anchor {
-                            self.backfill_after_stop(&series_id, upto).await;
+                    match self.service(ServiceId::Trakt).update(&update).await {
+                        Ok(outcome) => {
+                            let state = if matches!(outcome, Outcome::Skipped(_)) {
+                                TraktState::NoIds
+                            } else {
+                                TraktState::OnTrakt
+                            };
+                            self.mark_library(std::slice::from_ref(&item_id), Some(state));
+                            if let Some((series_id, upto)) = anchor {
+                                self.backfill_after_stop(&series_id, upto).await;
+                            }
+                            // No queue row and no flush in live mode: this is the
+                            // only moment the Trakt chip can turn.
+                            self.invalidate_lists();
+                            announce_synced();
                         }
-                        // No queue row and no flush in live mode: this is the
-                        // only moment the Trakt chip can turn.
-                        self.invalidate_lists();
-                        announce_synced();
-                        return;
-                    };
-                    if matches!(self.report(ServiceId::Trakt, &e), Failure::LoggedOut) {
-                        return;
-                    }
-                    if let Some(server_id) = server_id {
-                        push(&server_id, &item_id, true, &[ServiceId::Trakt]);
-                        self.flush().await;
+                        Err(e) => {
+                            if matches!(self.report(ServiceId::Trakt, &e), Failure::LoggedOut) {
+                                return;
+                            }
+                            if let Some(server_id) = server_id {
+                                push(&server_id, &item_id, true, &[ServiceId::Trakt]);
+                                self.flush().await;
+                            }
+                        }
                     }
                 });
             }
@@ -1126,6 +1131,52 @@ impl Tracker {
         self.invalidate_lists();
     }
 
+    /// Fetches fresh tracking state from online for one series and syncs the
+    /// local caches and `library_watched` table in `overrides.db`.
+    pub async fn sync_series_now(&'static self, series_id: String) -> Result<String> {
+        let session = self.session().context("no Emby session")?;
+        let active = self.active();
+        if active.is_empty() {
+            anyhow::bail!("No tracking service is logged in and enabled");
+        }
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.remove(&series_id);
+        }
+        if let Ok(mut ids) = self.show_ids.lock() {
+            ids.remove(&series_id);
+        }
+        self.invalidate_lists();
+
+        let mut summary = String::from("Tracking refreshed from online");
+        if active.contains(&ServiceId::Trakt) {
+            let series = session.client.item(&session.user_id, &series_id).await?;
+            let show = ShowIds::from_provider_ids(&series.provider_ids);
+            if let Ok(mut known) = self.show_ids.lock() {
+                known.insert(series_id.clone(), show.clone());
+            }
+            let state = if show.tvdb.is_some() || show.tmdb.is_some() || show.imdb.is_some() {
+                self.trakt.refresh_show(&show).await?
+            } else {
+                None
+            };
+            let episodes = session
+                .client
+                .series_episodes(&series_id, &session.user_id)
+                .await?;
+            if let Some(server_id) = session.server_id.clone() {
+                let (on_trakt, pending) =
+                    sync_series_library_db(server_id, session.user_id.clone(), episodes, state)
+                        .await?;
+                summary = format!(
+                    "Synced {} with Trakt: {on_trakt} watched, {pending} pending",
+                    series.name
+                );
+            }
+        }
+        announce_synced();
+        Ok(summary)
+    }
+
     /// The sync markers read the services again next time.
     fn invalidate_lists(&self) {
         if let Ok(mut lists) = self.lists.lock() {
@@ -1423,6 +1474,63 @@ impl Tracker {
         tracing::debug!("{} marker read failed: {error:#}", id.label());
         error.to_string().chars().take(80).collect()
     }
+}
+
+/// Syncs `library_watched` in `overrides.db` for one series against Trakt's
+/// freshly-fetched `ShowState`, returning `(on_trakt, pending)` counts.
+async fn sync_series_library_db(
+    server_id: String,
+    user_id: String,
+    episodes: Vec<BaseItem>,
+    state: Option<trakt::ShowState>,
+) -> Result<(usize, usize)> {
+    tokio::task::spawn_blocking(move || {
+        let mut played_rows = Vec::new();
+        let mut on_trakt = Vec::new();
+        let mut pending = Vec::new();
+        let mut no_ids = Vec::new();
+        let mut forget = Vec::new();
+
+        for episode in &episodes {
+            let played = episode.user_data.as_ref().is_some_and(|d| d.played);
+            if !played {
+                forget.push(episode.id.clone());
+                continue;
+            }
+            played_rows.push(PlayedRow {
+                item_id: episode.id.clone(),
+                series_id: episode.series_id.clone(),
+                played_at: last_played(episode),
+            });
+            let ids = ShowIds::from_provider_ids(&episode.provider_ids);
+            let watched = state
+                .as_ref()
+                .and_then(|s| s.episode_watched(&ids, episode_count(episode)));
+            match watched {
+                Some(true) => on_trakt.push(episode.id.clone()),
+                Some(false) => pending.push(episode.id.clone()),
+                None if state.is_some() => no_ids.push(episode.id.clone()),
+                None => pending.push(episode.id.clone()),
+            }
+        }
+
+        let now = tokens::now();
+        let db = Db::open_default()?;
+        let scope = LibraryScope {
+            server_id: &server_id,
+            user_id: &user_id,
+        };
+        db.record_played(scope, &played_rows, now)?;
+        db.set_library_state(scope, &on_trakt, TraktState::OnTrakt, now)?;
+        db.set_library_state(scope, &pending, TraktState::Pending, now)?;
+        db.set_library_state(scope, &no_ids, TraktState::NoIds, now)?;
+        for id in &forget {
+            db.forget_library_item(scope, id)?;
+        }
+        Ok((on_trakt.len(), pending.len()))
+    })
+    .await
+    .context("series library sync task failed")?
 }
 
 /// How many episodes the item covers (a file can hold `S01E01-E02`).

@@ -328,7 +328,9 @@ fn load(ui: &Ui, view: &Rc<SeriesView>, series_id: &str) {
         view.hero
             .buttons
             .append(&download_button(&ui, &view, &series));
-        view.hero.buttons.append(&settings_button(&series));
+        view.hero
+            .buttons
+            .append(&settings_button(&ui, &view, &series));
         super::hero::show_related(&ui, &view.related, &series);
         show_tracking(&view, &series_id);
 
@@ -722,9 +724,13 @@ fn download_button(ui: &Ui, view: &Rc<SeriesView>, series: &BaseItem) -> gtk::Me
 }
 
 /// Per-series settings menu, next to the download one.
-fn settings_button(series: &BaseItem) -> gtk::MenuButton {
+fn settings_button(ui: &Ui, view: &Rc<SeriesView>, series: &BaseItem) -> gtk::MenuButton {
     let menu = gtk::gio::Menu::new();
     menu.append(Some("Intros…"), Some("series-settings.intros"));
+    menu.append(
+        Some("Sync tracking from online"),
+        Some("series-settings.sync-tracking"),
+    );
     let button = gtk::MenuButton::builder()
         .icon_name(crate::ui::icons::SETTINGS)
         .tooltip_text("Series settings")
@@ -741,6 +747,47 @@ fn settings_button(series: &BaseItem) -> gtk::MenuButton {
         }
     });
     group.add_action(&intros);
+
+    let sync_tracking = gtk::gio::SimpleAction::new("sync-tracking", None);
+    let ui_sync = ui.clone();
+    let view_sync = Rc::downgrade(view);
+    let series_id = series.id.clone();
+    let action_ref = sync_tracking.clone();
+    sync_tracking.connect_activate(move |_, _| {
+        action_ref.set_enabled(false);
+        let ui = ui_sync.clone();
+        let view = view_sync.clone();
+        let series_id = series_id.clone();
+        let action = action_ref.clone();
+        glib::spawn_future_local(async move {
+            let id = series_id.clone();
+            let result =
+                spawn_tokio(
+                    async move { crate::tracking::tracker::get().sync_series_now(id).await },
+                )
+                .await;
+            action.set_enabled(true);
+            match result {
+                Ok(summary) => {
+                    ui.toast(&summary);
+                    if let Some(view) = view.upgrade() {
+                        show_tracking(&view, &series_id);
+                        let season_id = view
+                            .season_items
+                            .borrow()
+                            .get(view.seasons.selected())
+                            .map(|s| s.id.clone());
+                        if let Some(season_id) = season_id {
+                            load_episodes(&ui, &view, &series_id, &season_id);
+                        }
+                    }
+                }
+                Err(e) => ui.report_error("Could not sync tracking", &e),
+            }
+        });
+    });
+    group.add_action(&sync_tracking);
+
     button.insert_action_group("series-settings", Some(&group));
     button
 }
