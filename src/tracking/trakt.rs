@@ -978,6 +978,10 @@ impl Trakt {
         self.dirty.store(true, Ordering::Relaxed);
         *self.shows.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.movies.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Clear the stored activity fingerprint too: if Trakt's
+        // last_activities lags right after our own write, comparing against
+        // the pre-write fingerprint would resurrect the stale cache.
+        self.disk.lock().unwrap_or_else(|e| e.into_inner()).activity = None;
     }
 
     /// The user's watched movies: one call per session, until our own writes.
@@ -1005,10 +1009,15 @@ impl Trakt {
     /// our own writes. A check is one small `last_activities` call, and the
     /// list is downloaded only if the watched plays changed (or none is stored).
     async fn watched_shows(&self, fresh: bool) -> Result<Arc<WatchedShows>> {
+        self.watched_shows_with(fresh, false).await
+    }
+
+    async fn watched_shows_with(&self, fresh: bool, force: bool) -> Result<Arc<WatchedShows>> {
         self.ensure_loaded();
         let dirty = self.dirty.load(Ordering::Relaxed);
         let cached = self.shows.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some((checked, list)) = &cached
+        if !force
+            && let Some((checked, list)) = &cached
             && !dirty
             && !(fresh && checked.is_none_or(|at| at.elapsed() > LIST_FRESH))
             && !checked.is_some_and(|at| at.elapsed() > LIST_STALE)
@@ -1019,7 +1028,7 @@ impl Trakt {
             let disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
             disk.shows.is_some().then(|| disk.activity.clone())
         };
-        if stored.is_some() && !fresh && !dirty {
+        if !force && stored.is_some() && !fresh && !dirty {
             // Nothing asks for a check: use the stored list as it is.
             if let Some(list) = self.adopt_stored(None) {
                 return Ok(list);
@@ -1033,7 +1042,8 @@ impl Trakt {
                 None
             }
         };
-        if let (Some(activity), Some(Some(stored))) = (&activity, &stored)
+        if !force
+            && let (Some(activity), Some(Some(stored))) = (&activity, &stored)
             && activity == stored
             && let Some(list) = self.adopt_stored(Some(Instant::now()))
         {
@@ -1116,18 +1126,24 @@ impl Trakt {
 
     /// The show's Trakt id by its tvdb/tmdb/imdb id (cached on disk; a miss for the session).
     async fn show_id(&self, ids: &ShowIds) -> Result<Option<u64>> {
+        self.show_id_with(ids, false).await
+    }
+
+    async fn show_id_with(&self, ids: &ShowIds, force: bool) -> Result<Option<u64>> {
         let Some(key) = show_key(ids) else {
             return Ok(None);
         };
         self.ensure_loaded();
-        let cached = self
-            .show_ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .copied();
-        if let Some(found) = cached {
-            return Ok(found);
+        if !force {
+            let cached = self
+                .show_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .copied();
+            if let Some(found) = cached {
+                return Ok(found);
+            }
         }
         let mut found = None;
         for path in show_lookups(ids) {
@@ -1162,15 +1178,37 @@ impl Trakt {
         Ok(Some(ShowState { watched, episodes }))
     }
 
+    /// Force-fetches the watched list and this show's episode numbering from
+    /// Trakt, updating the disk cache.
+    pub async fn refresh_show(&self, ids: &ShowIds) -> Result<Option<ShowState>> {
+        let list = self.watched_shows_with(true, true).await?;
+        let (trakt_id, watched) = match list.find(ids) {
+            Some(found) => found,
+            None => match self.show_id_with(ids, true).await? {
+                Some(id) => (id, Arc::new(Watched::new())),
+                None => return Ok(None),
+            },
+        };
+        let episodes = self.numbering_with(trakt_id, true).await?;
+        Ok(Some(ShowState { watched, episodes }))
+    }
+
     /// The show's episode numbering on Trakt (stable, cached on disk).
     async fn numbering(&self, trakt_id: u64) -> Result<Arc<EpisodeMap>> {
+        self.numbering_with(trakt_id, false).await
+    }
+
+    async fn numbering_with(&self, trakt_id: u64, force: bool) -> Result<Arc<EpisodeMap>> {
         self.ensure_loaded();
-        let known = self
-            .numbering
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&trakt_id)
-            .cloned();
+        let known = if force {
+            None
+        } else {
+            self.numbering
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&trakt_id)
+                .cloned()
+        };
         match known {
             Some(episodes) => Ok(episodes),
             None => {
@@ -1881,5 +1919,18 @@ mod tests {
         assert_eq!(with("0"), Duration::from_secs(1));
         assert_eq!(with("abc"), Duration::from_secs(2));
         assert_eq!(retry_after(&HeaderMap::new()), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn forget_watched_clears_stored_activity() {
+        let trakt = Trakt::new();
+        {
+            let mut disk = trakt.disk.lock().unwrap();
+            disk.loaded = true;
+            disk.activity = Some("2026-12-01T00:00:00Z|||||".to_string());
+        }
+        trakt.forget_watched();
+        assert!(trakt.dirty.load(Ordering::Relaxed));
+        assert!(trakt.disk.lock().unwrap().activity.is_none());
     }
 }

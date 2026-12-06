@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [1.40.0] — 2026-12-06
+
+### Added
+- Series settings menu: Sync tracking from online to refresh Trakt progress, episode numbering, and the local library database for that series
+
+### Fixed
+- Trakt watched status no longer stays stale after a scrobble or history sync when Trakt's activity timestamp lags behind
+- Live scrobbles for titles unknown to Trakt no longer mark them as already synced in the local library database
+
 ## [1.39.1] — 2026-11-28
 
 ### Fixed
