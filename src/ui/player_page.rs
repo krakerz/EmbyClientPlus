@@ -301,6 +301,7 @@ struct Osd {
     fullscreen: gtk::Button,
     mute: gtk::Button,
     skip: gtk::Button,
+    skip_label: gtk::Label,
     up_next: gtk::Box,
     up_next_picture: gtk::Picture,
     up_next_title: gtk::Label,
@@ -316,6 +317,13 @@ struct Osd {
     volume_osd_label: gtk::Label,
     /// The open OSD menu, drawn in the window.
     menu: Rc<MenuPanel>,
+    hint_slots: Vec<HintSlot>,
+}
+
+struct HintSlot {
+    glyphs: gtk::Box,
+    key: Option<crate::keys::KeyAction>,
+    pad: Option<crate::controller::Action>,
 }
 
 impl PlayerPage {
@@ -417,6 +425,10 @@ impl PlayerPage {
     /// Closes the open menu without choosing in it.
     pub fn close_menu(&self) {
         self.inner.osd.menu.close(Closed::Dismissed);
+    }
+
+    pub fn refresh_hints(&self) {
+        self.inner.osd.refresh_hints();
     }
 
     /// Runs a player-context controller action.
@@ -589,16 +601,21 @@ impl PlayerPage {
         inner.apply_picture(aspect, zoom, false);
         inner.refresh_duration();
         inner.rebuild_menus();
+        inner.osd.refresh_hints();
     }
 }
 
 impl Osd {
     /// Tooltips name the key that does the same, as currently mapped
     /// (Preferences → Keyboard); with the controller in use, just the name.
+    /// Also updates the key/button glyph badges on the player buttons for
+    /// the last used input when enabled in Preferences.
     fn refresh_hints(&self) {
+        use crate::config::InputKind;
         use crate::keys::KeyAction;
         let bindings = crate::keys::bindings();
-        let pad = crate::ui::legend::pad_in_use();
+        let input = crate::ui::legend::last_input();
+        let pad = input == InputKind::Gamepad;
         let buttons: [(&gtk::Button, &str, KeyAction); 7] = [
             (
                 &self.previous,
@@ -624,6 +641,39 @@ impl Osd {
             };
             button.set_tooltip_text(Some(&text));
         }
+
+        let show = crate::config::Settings::load()
+            .unwrap_or_default()
+            .playback
+            .show_player_hints;
+        let cb = crate::controller::bindings();
+        for slot in &self.hint_slots {
+            super::clear(&slot.glyphs);
+            let mut has_glyph = false;
+            if show {
+                match input {
+                    InputKind::Keyboard | InputKind::Mouse => {
+                        if let Some(action) = slot.key
+                            && let Some(key) = bindings.keys(action).into_iter().next()
+                        {
+                            slot.glyphs
+                                .append(&super::legend::badge(&crate::keys::key_label(&key)));
+                            has_glyph = true;
+                        }
+                    }
+                    InputKind::Gamepad => {
+                        if let Some(action) = slot.pad {
+                            for p in cb.buttons(action) {
+                                slot.glyphs
+                                    .append(&super::legend::badge(super::legend::pad_glyph(p)));
+                                has_glyph = true;
+                            }
+                        }
+                    }
+                }
+            }
+            slot.glyphs.set_visible(has_glyph);
+        }
     }
 
     fn build(video: &gtk::GLArea) -> (Osd, gtk::Overlay) {
@@ -637,9 +687,81 @@ impl Osd {
                 .build()
         };
 
+        let hint_slot = |button: &gtk::Button, valign: gtk::Align| -> (gtk::Box, gtk::Box) {
+            button.set_halign(gtk::Align::Center);
+            button.set_valign(gtk::Align::Center);
+            button.set_vexpand(valign == gtk::Align::Fill);
+            let glyphs = gtk::Box::builder()
+                .spacing(3)
+                .halign(gtk::Align::Center)
+                .can_focus(false)
+                .focusable(false)
+                .visible(false)
+                .css_classes(["dim-label", "caption"])
+                .build();
+            let slot = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(3)
+                .halign(gtk::Align::Center)
+                .valign(valign)
+                .build();
+            slot.append(button);
+            slot.append(&glyphs);
+            button
+                .bind_property("visible", &slot, "visible")
+                .sync_create()
+                .build();
+            button
+                .bind_property("sensitive", &glyphs, "sensitive")
+                .sync_create()
+                .build();
+            (slot, glyphs)
+        };
+        let inline_hint_button =
+            |label_text: &str, css: &[&str]| -> (gtk::Button, gtk::Label, gtk::Box) {
+                let label = gtk::Label::builder()
+                    .label(label_text)
+                    .valign(gtk::Align::Center)
+                    .build();
+                let glyphs = gtk::Box::builder()
+                    .spacing(3)
+                    .valign(gtk::Align::Center)
+                    .can_focus(false)
+                    .focusable(false)
+                    .visible(false)
+                    .css_classes(["dim-label", "caption"])
+                    .build();
+                let content = gtk::Box::builder()
+                    .spacing(6)
+                    .halign(gtk::Align::Center)
+                    .valign(gtk::Align::Center)
+                    .build();
+                content.append(&label);
+                content.append(&glyphs);
+                let button = gtk::Button::builder()
+                    .child(&content)
+                    .css_classes(css)
+                    .build();
+                (button, label, glyphs)
+            };
+
         // Top: back + title.
         let back = icon_button(crate::ui::icons::BACK, "Back");
         back.set_action_name(Some("player.back"));
+        let back_glyphs = gtk::Box::builder()
+            .spacing(3)
+            .valign(gtk::Align::Center)
+            .can_focus(false)
+            .focusable(false)
+            .visible(false)
+            .css_classes(["dim-label", "caption"])
+            .build();
+        let back_slot = gtk::Box::builder()
+            .spacing(4)
+            .valign(gtk::Align::Center)
+            .build();
+        back_slot.append(&back);
+        back_slot.append(&back_glyphs);
         let title = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -652,6 +774,7 @@ impl Osd {
             .build();
         let titles = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
+            .valign(gtk::Align::Center)
             .hexpand(true)
             .build();
         titles.append(&title);
@@ -670,7 +793,7 @@ impl Osd {
             .spacing(12)
             .css_classes(["osd", "player-bar"])
             .build();
-        top_bar.append(&back);
+        top_bar.append(&back_slot);
         top_bar.append(&titles);
         top_bar.append(&origin);
         // The player hides the window's title bar, so this bar stands in for
@@ -724,8 +847,9 @@ impl Osd {
             .action_name("player.mute")
             .css_classes(["flat"])
             .build();
+        let (mute_slot, mute_glyphs) = hint_slot(&mute, gtk::Align::Center);
         let volume_box = gtk::Box::builder().spacing(6).build();
-        volume_box.append(&mute);
+        volume_box.append(&mute_slot);
         volume_box.append(&volume);
         // Menu openers are plain buttons: the menus are drawn in the window
         // (`Inner::open_menu`).
@@ -733,9 +857,13 @@ impl Osd {
         let audio = icon_button(crate::ui::icons::AUDIO, "Audio");
         let subtitles = icon_button(crate::ui::icons::SUBTITLES, "Subtitles");
         let quality = icon_button(crate::ui::icons::QUALITY, "Quality");
+        quality.set_valign(gtk::Align::Start);
         let picture = icon_button(crate::ui::icons::PICTURE, "Picture");
+        picture.set_valign(gtk::Align::Start);
         let shaders = icon_button(crate::ui::icons::SHADERS, "Shaders");
+        shaders.set_valign(gtk::Align::Start);
         let sleep = icon_button(crate::ui::icons::SLEEP, "Sleep timer");
+        sleep.set_valign(gtk::Align::Start);
         let sleep_label = gtk::Label::builder()
             .css_classes(["numeric", "caption-heading"])
             .visible(false)
@@ -758,28 +886,47 @@ impl Osd {
             )
             .tooltip_text("Frame interpolation through SVP (remembered for this title)")
             .css_classes(["flat", "svp-toggle", "osd-button"])
-            .valign(gtk::Align::Center)
+            .valign(gtk::Align::Start)
             .build();
         let fullscreen = icon_button(crate::ui::icons::FULLSCREEN, "Fullscreen");
 
+        let (previous_slot, previous_glyphs) = hint_slot(&previous, gtk::Align::Fill);
+        let (chapter_previous_slot, chapter_previous_glyphs) =
+            hint_slot(&chapter_previous, gtk::Align::Fill);
+        let (play_slot, play_glyphs) = hint_slot(&play, gtk::Align::Fill);
+        let (chapter_next_slot, chapter_next_glyphs) = hint_slot(&chapter_next, gtk::Align::Fill);
+        let (next_slot, next_glyphs) = hint_slot(&next, gtk::Align::Fill);
+        let (audio_slot, audio_glyphs) = hint_slot(&audio, gtk::Align::Start);
+        let (subtitles_slot, subtitles_glyphs) = hint_slot(&subtitles, gtk::Align::Start);
+        let (fullscreen_slot, fullscreen_glyphs) = hint_slot(&fullscreen, gtk::Align::Start);
+
         let buttons = gtk::CenterBox::new();
-        let start = gtk::Box::builder().spacing(6).build();
+        let start = gtk::Box::builder()
+            .spacing(6)
+            .valign(gtk::Align::Center)
+            .build();
         start.append(&volume_button);
-        let middle = gtk::Box::builder().spacing(12).build();
-        middle.append(&previous);
-        middle.append(&chapter_previous);
-        middle.append(&play);
-        middle.append(&chapter_next);
-        middle.append(&next);
-        let end = gtk::Box::builder().spacing(6).build();
-        end.append(&audio);
-        end.append(&subtitles);
+        let middle = gtk::Box::builder()
+            .spacing(12)
+            .valign(gtk::Align::Center)
+            .build();
+        middle.append(&previous_slot);
+        middle.append(&chapter_previous_slot);
+        middle.append(&play_slot);
+        middle.append(&chapter_next_slot);
+        middle.append(&next_slot);
+        let end = gtk::Box::builder()
+            .spacing(6)
+            .valign(gtk::Align::Center)
+            .build();
+        end.append(&audio_slot);
+        end.append(&subtitles_slot);
         end.append(&quality);
         end.append(&picture);
         end.append(&shaders);
         end.append(&sleep);
         end.append(&svp);
-        end.append(&fullscreen);
+        end.append(&fullscreen_slot);
         buttons.set_start_widget(Some(&start));
         buttons.set_center_widget(Some(&middle));
         buttons.set_end_widget(Some(&end));
@@ -799,14 +946,13 @@ impl Osd {
             .build();
 
         // Skip Intro / Skip Credits.
-        let skip = gtk::Button::builder()
-            .halign(gtk::Align::End)
-            .valign(gtk::Align::End)
-            .margin_end(32)
-            .margin_bottom(140)
-            .css_classes(["pill", "osd", "skip-button"])
-            .visible(false)
-            .build();
+        let (skip, skip_label, skip_glyphs) =
+            inline_hint_button("Skip Intro", &["pill", "osd", "skip-button"]);
+        skip.set_halign(gtk::Align::End);
+        skip.set_valign(gtk::Align::End);
+        skip.set_margin_end(32);
+        skip.set_margin_bottom(140);
+        skip.set_visible(false);
 
         // Up Next card.
         let up_next_picture = gtk::Picture::builder()
@@ -827,10 +973,8 @@ impl Osd {
             .xalign(0.0)
             .css_classes(["dim-label"])
             .build();
-        let up_next_play = gtk::Button::builder()
-            .label("Play Now")
-            .css_classes(["suggested-action", "pill"])
-            .build();
+        let (up_next_play, _, up_next_play_glyphs) =
+            inline_hint_button("Play Now", &["suggested-action", "pill"]);
         let up_next_cancel = gtk::Button::builder()
             .label("Cancel")
             .css_classes(["pill"])
@@ -934,6 +1078,7 @@ impl Osd {
             fullscreen,
             mute,
             skip,
+            skip_label,
             up_next,
             up_next_picture,
             up_next_title,
@@ -946,6 +1091,68 @@ impl Osd {
             volume_osd_level,
             volume_osd_label,
             menu,
+            hint_slots: vec![
+                HintSlot {
+                    glyphs: back_glyphs,
+                    key: Some(crate::keys::KeyAction::Leave),
+                    pad: Some(crate::controller::Action::Leave),
+                },
+                HintSlot {
+                    glyphs: previous_glyphs,
+                    key: Some(crate::keys::KeyAction::PreviousEpisode),
+                    pad: Some(crate::controller::Action::PreviousEpisode),
+                },
+                HintSlot {
+                    glyphs: chapter_previous_glyphs,
+                    key: Some(crate::keys::KeyAction::PreviousChapter),
+                    pad: Some(crate::controller::Action::PreviousChapter),
+                },
+                HintSlot {
+                    glyphs: play_glyphs,
+                    key: Some(crate::keys::KeyAction::PlayPause),
+                    pad: Some(crate::controller::Action::PlayPause),
+                },
+                HintSlot {
+                    glyphs: chapter_next_glyphs,
+                    key: Some(crate::keys::KeyAction::NextChapter),
+                    pad: Some(crate::controller::Action::NextChapter),
+                },
+                HintSlot {
+                    glyphs: next_glyphs,
+                    key: Some(crate::keys::KeyAction::NextEpisode),
+                    pad: Some(crate::controller::Action::NextEpisode),
+                },
+                HintSlot {
+                    glyphs: mute_glyphs,
+                    key: Some(crate::keys::KeyAction::Mute),
+                    pad: None,
+                },
+                HintSlot {
+                    glyphs: audio_glyphs,
+                    key: None,
+                    pad: Some(crate::controller::Action::AudioMenu),
+                },
+                HintSlot {
+                    glyphs: subtitles_glyphs,
+                    key: None,
+                    pad: Some(crate::controller::Action::SubtitleMenu),
+                },
+                HintSlot {
+                    glyphs: fullscreen_glyphs,
+                    key: Some(crate::keys::KeyAction::Fullscreen),
+                    pad: None,
+                },
+                HintSlot {
+                    glyphs: skip_glyphs,
+                    key: Some(crate::keys::KeyAction::Skip),
+                    pad: Some(crate::controller::Action::Skip),
+                },
+                HintSlot {
+                    glyphs: up_next_play_glyphs,
+                    key: Some(crate::keys::KeyAction::NextEpisode),
+                    pad: Some(crate::controller::Action::NextEpisode),
+                },
+            ],
         };
         (osd, overlay)
     }
@@ -1436,8 +1643,15 @@ impl Inner {
                     | gdk::ModifierType::ALT_MASK;
                 crate::ui::legend::keyboard_used();
                 match weak.upgrade() {
-                    Some(inner) if !modifiers.intersects(held) => inner.key(key),
-                    _ => glib::Propagation::Proceed,
+                    Some(inner) => {
+                        inner.osd.refresh_hints();
+                        if !modifiers.intersects(held) {
+                            inner.key(key)
+                        } else {
+                            glib::Propagation::Proceed
+                        }
+                    }
+                    None => glib::Propagation::Proceed,
                 }
             }
         ));
@@ -1968,7 +2182,7 @@ impl Inner {
             None
         };
         if let Some(label) = skip_label {
-            self.osd.skip.set_label(label);
+            self.osd.skip_label.set_label(label);
         }
         self.osd.skip.set_visible(skip_label.is_some());
 
@@ -2125,7 +2339,13 @@ impl Inner {
         else {
             return;
         };
-        let (x, top) = (f64::from(point.x()), f64::from(point.y()));
+        let (x, seek_top) = (f64::from(point.x()), f64::from(point.y()));
+        let top = self
+            .osd
+            .bottom
+            .child()
+            .and_then(|bar| bar.compute_point(&overlay, &gtk::graphene::Point::new(0.0, 0.0)))
+            .map_or(seek_top, |p| f64::from(p.y()));
         if flash {
             self.osd.preview.flash_at(&overlay, seconds, x, top);
         } else {

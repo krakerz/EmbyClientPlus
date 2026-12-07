@@ -154,6 +154,16 @@ fn show_with(parent: &impl IsA<gtk::Widget>, server: bool) {
         save(|s| s.playback.hide_osd_when_paused = on);
     });
     playback.add(&hide_paused);
+    let player_hints = adw::SwitchRow::builder()
+        .title("Show input hints in player")
+        .subtitle("Key or controller glyphs on player controls")
+        .active(settings.playback.show_player_hints)
+        .build();
+    player_hints.connect_active_notify(|row| {
+        let on = row.is_active();
+        save(|s| s.playback.show_player_hints = on);
+    });
+    playback.add(&player_hints);
     let volume = adw::SpinRow::with_range(0.0, 130.0, 5.0);
     volume.set_title("Default volume");
     volume.set_subtitle(

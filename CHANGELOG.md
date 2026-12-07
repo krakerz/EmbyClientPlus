@@ -6,6 +6,7 @@
 
 ### Added
 - Series settings menu: Sync tracking from online to refresh Trakt progress, episode numbering, and the local library database for that series
+- Remember the last input device used across launches and show key or controller glyphs on player controls, with a toggle in Preferences → General
 
 ### Fixed
 - Trakt watched status no longer stays stale after a scrobble or history sync when Trakt's activity timestamp lags behind

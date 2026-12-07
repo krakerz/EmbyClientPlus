@@ -10,6 +10,7 @@ use std::cell::Cell;
 use adw::prelude::*;
 
 use super::{Ui, icons};
+use crate::config::{InputKind, Settings};
 use crate::controller::{self, Action, Pad};
 
 const MARGIN: i32 = 12;
@@ -17,18 +18,35 @@ const MARGIN: i32 = 12;
 const CHROME: i32 = 30;
 
 thread_local! {
-    static PAD_IN_USE: Cell<bool> = const { Cell::new(false) };
+    static LAST_INPUT: Cell<InputKind> = const { Cell::new(InputKind::Mouse) };
 }
 
-/// The controller was used last (not the mouse or touch screen): keyboard
-/// hints don't apply.
-pub fn pad_in_use() -> bool {
-    PAD_IN_USE.get()
+/// Restores the remembered input device from settings at startup.
+pub fn init_last_input(kind: InputKind) {
+    LAST_INPUT.set(kind);
 }
 
-/// A key was pressed in the player: its hints apply again.
+pub fn last_input() -> InputKind {
+    LAST_INPUT.get()
+}
+
+pub fn set_last_input(kind: InputKind) {
+    if LAST_INPUT.replace(kind) != kind {
+        let _ = Settings::update(|s| s.window.last_input = kind);
+    }
+}
+
+/// A key was pressed: keyboard hints apply.
 pub fn keyboard_used() {
-    PAD_IN_USE.set(false);
+    set_last_input(InputKind::Keyboard);
+}
+
+pub fn mouse_used() {
+    set_last_input(InputKind::Mouse);
+}
+
+pub fn gamepad_used() {
+    set_last_input(InputKind::Gamepad);
 }
 
 pub struct Legend {
@@ -77,7 +95,9 @@ impl Legend {
     /// Controller pressed: the hints apply. Mouse or touch: they don't.
     pub fn set_in_use(&self, in_use: bool) {
         self.in_use.set(in_use);
-        PAD_IN_USE.set(in_use);
+        if in_use {
+            gamepad_used();
+        }
     }
 
     pub fn widget(&self) -> &gtk::Box {
@@ -175,8 +195,10 @@ impl Legend {
             if pads.is_empty() {
                 continue;
             }
-            self.hints
-                .append(&hint(pads.into_iter().map(|pad| badge(glyph(pad))), text));
+            self.hints.append(&hint(
+                pads.into_iter().map(|pad| badge(pad_glyph(pad))),
+                text,
+            ));
         }
         // The right stick isn't a button (nor remappable): its own hint.
         if panel.is_none() {
@@ -187,7 +209,7 @@ impl Legend {
 
 /// Button badges, then what they do. PlayStation face buttons render as
 /// symbolic icons so they sit at the same height as text badges like "L1".
-fn hint(glyphs: impl IntoIterator<Item = gtk::Widget>, text: &str) -> gtk::Box {
+pub(super) fn hint(glyphs: impl IntoIterator<Item = gtk::Widget>, text: &str) -> gtk::Box {
     let hint = gtk::Box::builder().spacing(6).build();
     for badge in glyphs {
         hint.append(&badge);
@@ -198,7 +220,7 @@ fn hint(glyphs: impl IntoIterator<Item = gtk::Widget>, text: &str) -> gtk::Box {
 
 /// A single button badge: an icon for the PlayStation face buttons,
 /// otherwise a text label. Both carry `legend-key` so they size the same.
-fn badge(glyph: &str) -> gtk::Widget {
+pub(super) fn badge(glyph: &str) -> gtk::Widget {
     match glyph {
         "✕" => icon_badge(icons::PAD_CROSS),
         "○" => icon_badge(icons::PAD_CIRCLE),
@@ -231,6 +253,6 @@ fn text_badge(glyph: &str) -> gtk::Widget {
 }
 
 /// The short name printed on a button badge.
-fn glyph(pad: Pad) -> &'static str {
+pub(super) fn pad_glyph(pad: Pad) -> &'static str {
     controller::label(pad, controller::style())
 }

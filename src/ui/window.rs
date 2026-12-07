@@ -32,7 +32,7 @@ gridview.poster-grid > child {
 }
 .player-bar {
     margin: 12px;
-    padding: 4px 14px;
+    padding: 10px 16px;
     border-radius: 14px;
 }
 /* The player's Downloaded / Local file tag, top right. */
@@ -125,6 +125,7 @@ button.menu-row:focus-visible {
 }
 .legend-key {
     min-width: 22px;
+    min-height: 20px;
     padding: 0 6px;
     border-radius: 6px;
     background: alpha(currentColor, 0.18);
@@ -381,9 +382,18 @@ async fn termination_requested() -> bool {
 const POINTER_JITTER: f64 = 4.0;
 
 fn pointer_used(state: &State) {
+    super::legend::mouse_used();
     if state.legend.is_in_use() {
         state.legend.set_in_use(false);
         state.refresh_legend();
+    }
+    if state
+        .ui
+        .borrow()
+        .as_ref()
+        .is_some_and(|ui| ui.player_visible())
+    {
+        state.player_page.refresh_hints();
     }
 }
 
@@ -411,6 +421,12 @@ pub fn build(app: &adw::Application, player: Player) -> adw::ApplicationWindow {
     content.add_overlay(legend.widget());
     toasts.set_child(Some(&content));
     let window_settings = Settings::load().unwrap_or_default().window;
+    super::legend::init_last_input(window_settings.last_input);
+    if window_settings.last_input == crate::config::InputKind::Gamepad
+        && crate::controller::connected().is_some()
+    {
+        legend.set_in_use(true);
+    }
     apply_theme(window_settings.theme);
     super::apply_ui_scale(window_settings.ui_scale);
     let window = adw::ApplicationWindow::builder()
@@ -470,6 +486,9 @@ pub fn build(app: &adw::Application, player: Player) -> adw::ApplicationWindow {
                 state.legend.set_in_use(true);
                 super::gamepad::handle(&window, ui.as_ref(), pad, repeat);
                 state.refresh_legend();
+                if ui.as_ref().is_some_and(|ui| ui.player_visible()) {
+                    state.player_page.refresh_hints();
+                }
             }
         }
     });
@@ -526,6 +545,14 @@ pub fn build(app: &adw::Application, player: Player) -> adw::ApplicationWindow {
         move || {
             if let Some(state) = state.upgrade() {
                 state.refresh_legend();
+                if state
+                    .ui
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|ui| ui.player_visible())
+                {
+                    state.player_page.refresh_hints();
+                }
             }
         }
     });
@@ -566,6 +593,14 @@ pub fn build(app: &adw::Application, player: Player) -> adw::ApplicationWindow {
         move |_| {
             if let Some(state) = state.upgrade() {
                 state.refresh_legend();
+                if state
+                    .ui
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|ui| ui.player_visible())
+                {
+                    state.player_page.refresh_hints();
+                }
             }
         }
     });
@@ -668,6 +703,14 @@ fn show_main(state: &Rc<State>, mut session: Session) {
         move |_| {
             if let Some(state) = state.upgrade() {
                 state.refresh_legend();
+                if state
+                    .ui
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|ui| ui.player_visible())
+                {
+                    state.player_page.refresh_hints();
+                }
             }
         }
     });
@@ -678,6 +721,14 @@ fn show_main(state: &Rc<State>, mut session: Session) {
         sheet.connect_notify_local(Some(property), move |_, _| {
             if let Some(state) = state.upgrade() {
                 state.refresh_legend();
+                if state
+                    .ui
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|ui| ui.player_visible())
+                {
+                    state.player_page.refresh_hints();
+                }
             }
         });
     }
@@ -821,6 +872,11 @@ fn attach_search_key(window: &adw::ApplicationWindow, state: &Rc<State>) {
             let Some(name) = crate::keys::key_press_name(key, modifiers) else {
                 return glib::Propagation::Proceed;
             };
+            super::legend::keyboard_used();
+            if state.legend.is_in_use() {
+                state.legend.set_in_use(false);
+                state.refresh_legend();
+            }
             if crate::keys::bindings().action_for(&name) != Some(crate::keys::KeyAction::Search) {
                 return glib::Propagation::Proceed;
             }
