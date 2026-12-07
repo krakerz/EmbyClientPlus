@@ -2,11 +2,15 @@
 
 ## [Unreleased]
 
+## [1.41.0] — 2026-12-07
+
+### Added
+- Remember the last input device used across launches and show key or controller glyphs on player controls, with a toggle in Preferences → General
+
 ## [1.40.0] — 2026-12-06
 
 ### Added
 - Series settings menu: Sync tracking from online to refresh Trakt progress, episode numbering, and the local library database for that series
-- Remember the last input device used across launches and show key or controller glyphs on player controls, with a toggle in Preferences → General
 
 ### Fixed
 - Trakt watched status no longer stays stale after a scrobble or history sync when Trakt's activity timestamp lags behind
