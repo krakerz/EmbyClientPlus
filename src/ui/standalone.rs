@@ -31,6 +31,7 @@ struct State {
 pub fn present(app: &adw::Application, player: Player, target: Option<&str>) {
     let settings = crate::config::Settings::load().unwrap_or_default();
     super::window::load_css();
+    super::legend::init_last_input(settings.window.last_input);
     super::window::apply_theme(settings.window.theme);
     super::apply_ui_scale(settings.window.ui_scale);
 

@@ -416,6 +416,19 @@ pub struct WindowSettings {
     /// Home's −/+ buttons; 1.0 as designed.
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f64,
+    /// Last input device used, remembered across launches.
+    #[serde(default)]
+    pub last_input: InputKind,
+}
+
+/// Last input device used by the user (keyboard, mouse, or gamepad).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InputKind {
+    Keyboard,
+    #[default]
+    Mouse,
+    Gamepad,
 }
 
 /// Colour scheme. Dark by default: SteamOS reports a light preference, so
@@ -437,6 +450,7 @@ impl Default for WindowSettings {
             fullscreen: FullscreenMode::default(),
             theme: Theme::default(),
             ui_scale: default_ui_scale(),
+            last_input: InputKind::default(),
         }
     }
 }
@@ -669,6 +683,9 @@ pub struct PlaybackSettings {
     /// the title from the server instead (Original goes back to the file).
     #[serde(default)]
     pub download_quality_streams: bool,
+    /// Show key / mouse / gamepad glyphs in the player OSD.
+    #[serde(default = "default_true")]
+    pub show_player_hints: bool,
 }
 
 /// Emby's `IntroSkipMode`.
@@ -824,6 +841,7 @@ impl Default for PlaybackSettings {
             resume_rewind_seconds: 0,
             intro_skip: IntroSkip::default(),
             download_quality_streams: false,
+            show_player_hints: true,
         }
     }
 }
