@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [1.41.1] — 2026-12-10
+
+### Fixed
+- SVP comes back on its own when SVP Manager crashes, instead of staying off until Emby+ is restarted
+
 ## [1.41.0] — 2026-12-07
 
 ### Added

@@ -346,6 +346,7 @@ impl Player {
         diag::switches();
         spawn_event_thread(mpv);
         diag::spawn_stats_thread(mpv);
+        diag::spawn_health_thread(mpv);
         let player = Self { mpv };
         let _ = CURRENT.set(player);
         Ok(player)
