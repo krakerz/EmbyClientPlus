@@ -87,31 +87,45 @@ pub fn installed() -> bool {
 }
 
 /// Scans /proc for the SVPManager process (its `comm` is exactly that).
+/// A zombie (crashed, not yet reaped) is gone for our purposes.
 #[cfg(target_os = "linux")]
 pub fn manager_running() -> bool {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    entries.filter_map(Result::ok).any(|entry| {
-        let is_pid = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()));
-        is_pid
-            && std::fs::read_to_string(entry.path().join("comm"))
-                .is_ok_and(|comm| is_manager(&comm))
+    manager_pid().is_some()
+}
+
+/// Pid of the live SVPManager process, if any.
+#[cfg(target_os = "linux")]
+pub fn manager_pid() -> Option<u32> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    entries.filter_map(Result::ok).find_map(|entry| {
+        let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+        let dir = entry.path();
+        let comm = std::fs::read_to_string(dir.join("comm")).ok()?;
+        if !is_manager(&comm) {
+            return None;
+        }
+        let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
+        (proc_state(&stat) != Some('Z')).then_some(pid)
     })
+}
+
+/// The state letter of a `/proc/<pid>/stat` line (`Z` = zombie). The comm
+/// field can hold spaces and parentheses, so the last `)` ends it.
+#[cfg(any(target_os = "linux", test))]
+fn proc_state(stat: &str) -> Option<char> {
+    stat[stat.rfind(')')? + 1..].trim_start().chars().next()
 }
 
 /// Looks through the running processes for SVP Manager.
 #[cfg(not(target_os = "linux"))]
 pub fn manager_running() -> bool {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
     let mut system = System::new();
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
     system.processes().values().any(|process| {
         let name = process.name().to_string_lossy();
         is_manager(name.strip_suffix(".exe").unwrap_or(&name))
+            && process.status() != ProcessStatus::Zombie
     })
 }
 
@@ -630,12 +644,105 @@ fn watch_for_early_exit() {
     });
 }
 
+/// Set by [`stop_started`]: the app is quitting, so no restarts.
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// When the Manager we started was spawned (compat early-exit check).
+static STARTED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Crash-loop guard: this many restarts per [`RESTART_WINDOW`], then give up.
+const MAX_RESTARTS: usize = 3;
+const RESTART_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Sliding-window limit on automatic restarts.
+#[derive(Default)]
+struct RestartLimiter {
+    restarts: Vec<std::time::Instant>,
+}
+
+impl RestartLimiter {
+    /// Records a restart at `now` if the budget allows it.
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        self.restarts
+            .retain(|&t| now.saturating_duration_since(t) < RESTART_WINDOW);
+        if self.restarts.len() >= MAX_RESTARTS {
+            return false;
+        }
+        self.restarts.push(now);
+        true
+    }
+}
+
+/// Takes the Manager we started out of [`STARTED`] if it has exited, which
+/// also reaps it (an unreaped child stays a zombie that looks "running").
+fn reap_exited() -> Option<std::process::ExitStatus> {
+    let mut started = STARTED.lock().ok()?;
+    let status = started.as_mut()?.try_wait().ok().flatten()?;
+    *started = None;
+    Some(status)
+}
+
+/// Whether an exit this soon after spawning is the compat glibc failure,
+/// which `watch_for_early_exit` reports with a toast instead.
+fn is_early_compat_exit() -> bool {
+    #[cfg(target_os = "linux")]
+    if crate::flavour::is_compat() {
+        return STARTED_AT
+            .lock()
+            .ok()
+            .and_then(|at| *at)
+            .is_none_or(|at| at.elapsed() < EARLY_EXIT_WINDOW);
+    }
+    false
+}
+
+/// Restarts the Manager we started if it dies (SVP crashed on a handheld
+/// mid-playback); SVP re-attaches to mpv's socket by itself.
+fn spawn_watchdog() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::thread::spawn(|| {
+            let mut limiter = RestartLimiter::default();
+            let mut gave_up = false;
+            loop {
+                std::thread::sleep(WATCH_INTERVAL);
+                if QUITTING.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let Some(status) = reap_exited() else {
+                    continue;
+                };
+                tracing::warn!("SVP Manager exited unexpectedly ({status})");
+                // A clean exit is the user quitting it (tray): leave it closed;
+                // playback start brings it back as before.
+                if status.success() || is_early_compat_exit() {
+                    continue;
+                }
+                if limiter.allow(std::time::Instant::now()) {
+                    gave_up = false;
+                    ensure_running();
+                } else if !gave_up {
+                    gave_up = true;
+                    tracing::warn!(
+                        "SVP Manager died {MAX_RESTARTS} times in {} min; not restarting it again for now",
+                        RESTART_WINDOW.as_secs() / 60
+                    );
+                }
+            }
+        });
+    });
+}
+
 /// Starts SVP Manager if it isn't running: at app launch (when auto-start
 /// is on), so it's ready before any video, and again at playback if it
 /// was closed. On the desktop it sits in the tray. In Game Mode it shares
 /// gamescope's X display, but without Steam's game id it isn't part of
 /// this app as far as gamescope is concerned, so it never takes focus.
 pub fn ensure_running() {
+    if let Some(status) = reap_exited() {
+        tracing::warn!("SVP Manager exited unexpectedly ({status})");
+    }
     if manager_running() {
         return;
     }
@@ -677,8 +784,20 @@ pub fn ensure_running() {
         Ok(child) => {
             tracing::info!("started SVP Manager (pid {})", child.id());
             if let Ok(mut started) = STARTED.lock() {
+                // Checked under the lock: `stop_started` sets the flag
+                // before taking it, so a restart can't outlive the quit.
+                if QUITTING.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut child = child;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
                 *started = Some(child);
             }
+            if let Ok(mut at) = STARTED_AT.lock() {
+                *at = Some(std::time::Instant::now());
+            }
+            spawn_watchdog();
             #[cfg(target_os = "linux")]
             if crate::flavour::is_compat() {
                 watch_for_early_exit();
@@ -690,6 +809,7 @@ pub fn ensure_running() {
 
 /// Stops the SVP Manager started by [`ensure_running`], at app exit.
 pub fn stop_started() {
+    QUITTING.store(true, std::sync::atomic::Ordering::Relaxed);
     let Ok(mut started) = STARTED.lock() else {
         return;
     };
@@ -720,12 +840,55 @@ fn is_manager(comm: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_manager;
+    use super::{MAX_RESTARTS, RESTART_WINDOW, RestartLimiter, is_manager, proc_state};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn matches_only_the_manager_process() {
         assert!(is_manager("SVPManager\n"));
         assert!(!is_manager("SVPManager2"));
         assert!(!is_manager("mpv"));
+    }
+
+    #[test]
+    fn proc_state_survives_odd_comm_names() {
+        assert_eq!(proc_state("42 (SVPManager) Z 1 42 42 0"), Some('Z'));
+        assert_eq!(proc_state("42 (SVPManager) S 1 42 42 0"), Some('S'));
+        assert_eq!(proc_state("42 (a b) R) Z 1 2"), Some('Z'));
+        assert_eq!(proc_state("42 (x (y) R 1"), Some('R'));
+        assert_eq!(proc_state("garbage"), None);
+        assert_eq!(proc_state("1 (x)"), None);
+    }
+
+    #[test]
+    fn restart_limiter_caps_then_recovers() {
+        let mut limiter = RestartLimiter::default();
+        let t0 = Instant::now();
+        for i in 0..MAX_RESTARTS {
+            assert!(limiter.allow(t0 + Duration::from_secs(i as u64)));
+        }
+        assert!(!limiter.allow(t0 + Duration::from_secs(60)));
+        assert!(limiter.allow(t0 + RESTART_WINDOW + Duration::from_secs(1)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn killed_child_is_reaped_and_not_counted_as_running() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        assert!(child.try_wait().unwrap().is_none());
+        // SAFETY: signal to the child we just spawned.
+        unsafe { libc::kill(child.id() as i32, libc::SIGABRT) };
+        // Zombie until reaped.
+        std::thread::sleep(Duration::from_millis(200));
+        #[cfg(target_os = "linux")]
+        {
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+            assert_eq!(proc_state(&stat), Some('Z'));
+        }
+        let status = child.try_wait().unwrap().expect("exited");
+        assert!(!status.success());
     }
 }

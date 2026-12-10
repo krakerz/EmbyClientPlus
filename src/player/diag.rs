@@ -320,6 +320,100 @@ pub fn spawn_stats_thread(mpv: &'static Mpv) {
     });
 }
 
+const HEALTH_INTERVAL_SECS: u32 = 60;
+
+/// Resident memory in MiB of a process, from `/proc/<pid>/statm` (Linux).
+#[cfg(target_os = "linux")]
+fn rss_mib(pid: &str) -> Option<u64> {
+    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    Some(statm_resident_pages(&statm)? * page / (1024 * 1024))
+}
+
+/// The second `statm` field: resident pages.
+#[cfg(any(target_os = "linux", test))]
+fn statm_resident_pages(statm: &str) -> Option<u64> {
+    statm.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// "+N" for the change since the last line, "n/a" when either read failed.
+fn delta(before: Option<i64>, now: Option<i64>) -> String {
+    match (before, now) {
+        (Some(before), Some(now)) => format!("{:+}", now - before),
+        _ => "n/a".into(),
+    }
+}
+
+/// Process memory part of the health line: ours and SVP Manager's.
+fn memory_summary() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let mib = |v: Option<u64>| v.map_or_else(|| "n/a".into(), |v| format!("{v}MiB"));
+        let svp = crate::svp::manager_pid().map_or_else(
+            || "none".into(),
+            |pid| format!("{pid} rss={}", mib(rss_mib(&pid.to_string()))),
+        );
+        format!("rss={} svp-manager(pid={svp})", mib(rss_mib("self")))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        String::new()
+    }
+}
+
+/// One compact INFO line every 60 s while a file plays unpaused, and one
+/// when it ends, so a frame-rate wobble leaves numbers behind. Always on:
+/// seven property reads a minute are negligible next to the opt-in 10 s
+/// stats. At the end mpv may no longer answer; those fields then read n/a.
+pub fn spawn_health_thread(mpv: &'static Mpv) {
+    std::thread::spawn(move || {
+        let mut prev: Option<[i64; 3]> = None;
+        let mut was_loaded = false;
+        let mut ticks = 0u32;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let loaded = LOADED.load(Relaxed);
+            let ended = was_loaded && !loaded;
+            if loaded && !was_loaded {
+                prev = None;
+                ticks = 0;
+            }
+            was_loaded = loaded;
+            if loaded && !PAUSED.load(Relaxed) {
+                ticks += 1;
+            }
+            if !(ended || ticks >= HEALTH_INTERVAL_SECS) {
+                continue;
+            }
+            ticks = 0;
+            let drops = [
+                "frame-drop-count",
+                "decoder-frame-drop-count",
+                "vo-delayed-frame-count",
+            ]
+            .map(|name| prop::<i64>(mpv, name));
+            let d = |i: usize| delta(prev.map(|p| p[i]), drops[i]);
+            let svp_in_vf = prop::<String>(mpv, "vf").is_some_and(|vf| vf.contains("svp"));
+            tracing::info!(
+                target: "embyclientplus::player::stats",
+                "playback health{}: vf-fps={} vsync-jitter={} drops(frame={}, decoder={}, vo-delayed={}) \
+                 svp-in-vf={svp_in_vf} {}",
+                if ended { " (end)" } else { "" },
+                num(prop(mpv, "estimated-vf-fps")),
+                num(prop(mpv, "vsync-jitter")),
+                d(0),
+                d(1),
+                d(2),
+                memory_summary(),
+            );
+            if !ended && let [Some(a), Some(b), Some(c)] = drops {
+                prev = Some([a, b, c]);
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DisplayFps, Switches, game_mode_fps};
@@ -425,5 +519,19 @@ mod tests {
         assert!(!parse(&[("EMBYCLIENTPLUS_REPORT_SWAP", "0")]).report_swap);
         assert!(parse(&[("EMBYCLIENTPLUS_REPORT_SWAP", "1")]).report_swap);
         assert!(parse(&[]).report_swap);
+    }
+
+    #[test]
+    fn delta_needs_both_reads() {
+        assert_eq!(super::delta(Some(3), Some(8)), "+5");
+        assert_eq!(super::delta(Some(3), Some(3)), "+0");
+        assert_eq!(super::delta(None, Some(3)), "n/a");
+        assert_eq!(super::delta(Some(3), None), "n/a");
+    }
+
+    #[test]
+    fn statm_second_field_is_resident() {
+        assert_eq!(super::statm_resident_pages("100 25 3 1 0 9 0"), Some(25));
+        assert_eq!(super::statm_resident_pages("100"), None);
     }
 }
