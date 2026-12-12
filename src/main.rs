@@ -115,6 +115,8 @@ fn main() -> glib::ExitCode {
             window.present();
             return;
         }
+        #[cfg(target_os = "linux")]
+        dnd::recover_stale();
         ui::icons::install();
         gamescope::calm_animations();
         ui::app_menu::install(app, player_only.is_none());
