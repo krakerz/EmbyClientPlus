@@ -158,6 +158,7 @@ pub fn present(app: &adw::Application, player: Player, target: Option<&str>) {
             glib::Propagation::Proceed
         }
     });
+    super::window::install_shutdown_handler(&window);
     window.present();
     if let Some(target) = target {
         play(&state, crate::local::media(target));

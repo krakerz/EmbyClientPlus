@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [1.41.2] — 2026-12-12
+
+### Fixed
+- Do not disturb now turns back off reliably after a crash, force-close, Preferences toggle, or `--player` termination signal
+
 ## [1.41.1] — 2026-12-10
 
 ### Fixed

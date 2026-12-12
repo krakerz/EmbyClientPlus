@@ -325,6 +325,28 @@ pub fn shut_down(window: &gtk::Window) {
 /// After a termination signal, the longest a clean shutdown may take.
 const SHUTDOWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Steam's "Exit game", a logout or Ctrl+C: shut down as if the window
+/// were closed (final playback report, SVP Manager stopped).
+pub(super) fn install_shutdown_handler(window: &adw::ApplicationWindow) {
+    SHUTDOWN_WINDOW.with(|slot| slot.replace(window.downgrade()));
+    spawn_detached(async {
+        if !termination_requested().await {
+            return;
+        }
+        tracing::info!("termination signal: shutting down");
+        glib::MainContext::default().invoke(|| {
+            if let Some(window) = SHUTDOWN_WINDOW.with(|slot| slot.borrow().upgrade()) {
+                shut_down(window.upcast_ref());
+            }
+        });
+        // The signal no longer kills us by default: if shutdown hangs,
+        // don't outlive the request.
+        tokio::time::sleep(SHUTDOWN_DEADLINE).await;
+        tracing::warn!("shutdown took too long; exiting");
+        std::process::exit(0);
+    });
+}
+
 /// Resolves when the first of `futures` does.
 async fn futures_select_any<F: std::future::Future + Unpin>(futures: impl Iterator<Item = F>) {
     let mut futures: Vec<F> = futures.collect();
@@ -520,25 +542,7 @@ pub fn build(app: &adw::Application, player: Player) -> adw::ApplicationWindow {
         }
     });
     super::gamepad::track_focus(&window);
-    // Steam's "Exit game", a logout or Ctrl+C: shut down as if the window
-    // were closed (final playback report, SVP Manager stopped).
-    SHUTDOWN_WINDOW.with(|slot| slot.replace(window.downgrade()));
-    spawn_detached(async {
-        if !termination_requested().await {
-            return;
-        }
-        tracing::info!("termination signal: shutting down");
-        glib::MainContext::default().invoke(|| {
-            if let Some(window) = SHUTDOWN_WINDOW.with(|slot| slot.borrow().upgrade()) {
-                shut_down(window.upcast_ref());
-            }
-        });
-        // The signal no longer kills us by default: if shutdown hangs,
-        // don't outlive the request.
-        tokio::time::sleep(SHUTDOWN_DEADLINE).await;
-        tracing::warn!("shutdown took too long; exiting");
-        std::process::exit(0);
-    });
+    install_shutdown_handler(&window);
     // The legend follows the controller, the mapping and open dialogs.
     crate::controller::on_change({
         let state = Rc::downgrade(&state);

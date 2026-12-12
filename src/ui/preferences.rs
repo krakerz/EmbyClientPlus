@@ -1478,6 +1478,9 @@ fn do_not_disturb_row(settings: &Settings) -> adw::ExpanderRow {
     row.connect_enable_expansion_notify(|row| {
         let on = row.enables_expansion();
         save(|s| s.playback.do_not_disturb = on);
+        if !on {
+            crate::dnd::set(false);
+        }
     });
     for (title, value, setter) in [
         (
