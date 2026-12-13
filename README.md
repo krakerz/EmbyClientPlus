@@ -1,23 +1,46 @@
+<div align="center">
+
+<img src="packaging/io.github.krakerz.EmbyClientPlus.svg" width="128" height="128" alt="Emby Client+ logo" />
+
 # Emby Client+
 
-A native Emby client for Linux, Windows and macOS with SVP frame interpolation, built for the desktop and Steam Game Mode.
+**A native Emby client for Linux, Windows and macOS with SVP frame interpolation, built for the desktop and Steam Game Mode.**
+
+[![Latest Release](https://img.shields.io/github/v/release/krakerz/EmbyClientPlus?style=for-the-badge&logo=github&label=Release&color=7EC8E3)](https://github.com/krakerz/EmbyClientPlus/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/krakerz/EmbyClientPlus/total?style=for-the-badge&label=Downloads&color=4A5A6A)](https://github.com/krakerz/EmbyClientPlus/releases)
+[![Platform](https://img.shields.io/badge/Linux%20%7C%20Windows%20%7C%20macOS-Rust%20%2B%20GTK4-3DDC84?style=for-the-badge&logoColor=white)](https://github.com/krakerz/EmbyClientPlus/releases/latest)
+[![License](https://img.shields.io/github/license/krakerz/EmbyClientPlus?style=for-the-badge&color=5C7CFA)](LICENSE)
+
+[Installation](#installation) • [Features](#features) • [Dependencies](#dependencies) • [Building](#building-from-source) • [Usage](#usage) • [FAQ](#faq)
+
+</div>
 
 ## Description
 
 Emby's official desktop apps either wrap a web view or lack VapourSynth support for SVP 4 frame interpolation and controller-first Steam Game Mode integration. Emby Client+ pairs a native GTK4/libadwaita interface with an in-process `libmpv` built with VapourSynth, so SVP 4 attaches just as it does to standalone `mpv`, alongside full gamepad navigation and automatic display refresh-rate switching in Game Mode.
 
+> [!NOTE]
+> SVP 4 is optional — playback works without it, and standalone `--player` mode plays local files and stream URLs without an Emby server.
+
 ## Features
 
+### Library & playback
 - **Browsing:** Home follows your Emby library order and visibility; library grids with remembered sort and filters (decade, HD/SD, subtitles, rating, recently added) and an A–Z strip, Suggestions, Episodes (TV) and Collections tabs; series open on the season you're watching; details show original title, air dates, studios, genres, tags and each season's own overview when the server has them; cast, Extras and Parts, More Like This, Included In, favourites, History, search.
 - **Playback:** direct play or transcode (Original down to 420 kbps), version picker, resume and watched state synced, chapters with seek-bar previews, Skip Intro/Credits (or always skip/always show per series), Up Next, sleep timer, aspect/zoom, black-bar blur/glow.
+- **Profile:** your Emby account's own settings (languages, subtitle mode, autoplay, intro skipping, hidden watched items, library order), picture, password and PIN; shared with Emby's apps. Audio and subtitle languages can also be set per library (Preferences → General → Library languages), and each series or movie remembers its own.
+
+### Video & frame interpolation
 - **Picture:** quality presets or custom scalers and debanding strength, deinterlacing, and per-title shaders: FSR, Anime4K, chroma upscalers (KrigBilateral, Chroma from Luma), luma upscalers (RAVU, NNEDI3, FSRCNNX), sharpeners (AMD CAS, Adaptive sharpen), plus your own.
 - **SVP:** attaches when SVP 4 is installed; per-title toggle with a status light; mpv frame blending as an alternative; Preferences shows SVP's main settings and can override them.
-- **Profile:** your Emby account's own settings (languages, subtitle mode, autoplay, intro skipping, hidden watched items, library order), picture, password and PIN; shared with Emby's apps. Audio and subtitle languages can also be set per library (Preferences → General → Library languages), and each series or movie remembers its own.
-- **Tracking:** MyAnimeList, AniList, Kitsu and Trakt follow what you watch, including split anime seasons (matched through AniBridge) and downloads watched offline; MyAnimeList and AniList log in from Desktop Mode; Trakt uses your own free Client ID (see [below](#trakt-use-your-own-client-id)).
+
+### Offline, music & tracking
 - **Downloads:** original files or smaller server-converted copies (1080p/720p; default, per series or asked each time) for offline play with the full player; pause and resume (also all at once), clear the queue, resuming after the app closes, with disk space shown; auto-download keeps a series' next unwatched episodes and can delete watched ones; downloaded titles are badged.
+- **Tracking:** MyAnimeList, AniList, Kitsu and Trakt follow what you watch, including split anime seasons (matched through AniBridge) and downloads watched offline; MyAnimeList and AniList log in from Desktop Mode; Trakt uses your own free Client ID (see [below](#trakt-use-your-own-client-id)).
 - **Music:** mini player, queue, shuffle/repeat, gapless, playlists, Instant Mix, media keys and now-playing on every OS.
+
+### Desktop & Steam Game Mode
 - **Controller & Steam Deck:** everything works with a gamepad, with on-screen hints and remappable buttons; Steam library artwork included.
-- **Also:** standalone player for local files and links (`--player`), UI size 50–200%, light/dark theme, own `mpv.conf`, YouTube trailers (`yt-dlp`), self-updates.
+- **Also:** standalone player for local files and links (`--player`), automatic Do Not Disturb during playback on Linux, UI size 50–200%, light/dark theme, own `mpv.conf`, YouTube trailers (`yt-dlp`), self-updates.
 
 ## Dependencies
 
@@ -82,8 +105,8 @@ needs a system with glibc 2.38 or later (SVP's own requirement). The tar.gz uses
 and libadwaita and brings the player's own libraries (FFmpeg, libplacebo, …); like the plain
 AppImage it needs a current glibc and says so at start if the system's is too old.
 
-macOS: the app isn't notarized; allow it once in System Settings → Privacy & Security → **Open
-Anyway** (or `xattr -dr com.apple.quarantine "/Applications/Emby Client+.app"`).
+> [!NOTE]
+> **macOS:** the app isn't notarized; allow it once in System Settings → Privacy & Security → **Open Anyway** (or `xattr -dr com.apple.quarantine "/Applications/Emby Client+.app"`).
 
 Every build updates itself (Preferences → General → Updates). SVP 4 is optional and found in its usual
 folder (`~/SVP4`, `C:\Program Files\SVP 4`, `/Applications/SVP 4 Mac.app`) or one you set. On
@@ -105,9 +128,14 @@ scripts/build-libmpv.sh && cargo build --release --locked && target/release/emby
 EMBYCLIENTPLUS_PORTABLE=1 cargo build --release --locked && packaging/package.sh   # release packages → dist/
 ```
 
+<details>
+<summary>When to rebuild <code>libmpv</code></summary>
+
 `scripts/build-libmpv.sh` builds mpv 0.42.0 into `third_party/`. Run it again after your distribution
 updates FFmpeg or libplacebo (a "Could not find dependency: libplacebo.so.N" error when packaging
 means the old build is linked against a library that's gone).
+
+</details>
 
 **Windows (MSYS2 UCRT64):**
 
@@ -240,11 +268,12 @@ are skipped, with a warning in the log. Ordinary `.glsl` / `.hook` shaders work.
 **Is HDR supported?** Not really: HDR plays converted to SDR, untested. SVP starts off for HDR
 titles unless you turn it on for that title.
 
-## License
+## Credits
 
 Licensed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE)).
 
-Bundled shaders retain their respective licenses (MIT, BSD-3-Clause, LGPL-3.0; see `data/shaders/<group>/` and the installed copies). Bundled icons are from [Lucide](https://lucide.dev/) (ISC, `data/icons/LICENSE`).
+- **Icons:** [Lucide](https://lucide.dev/) (ISC, `data/icons/LICENSE`)
+- **Shaders:** bundled shaders retain their respective licenses (MIT, BSD-3-Clause, LGPL-3.0; see `data/shaders/<group>/` and the installed copies)
 
 ---
 
