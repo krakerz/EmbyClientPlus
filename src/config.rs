@@ -516,10 +516,59 @@ pub struct TrackingSettings {
     /// Minutes between sends of queued Trakt updates; 0: only when quitting.
     #[serde(default = "default_trakt_sync_minutes")]
     pub trakt_sync_minutes: u32,
+    /// How often the startup sync checks Trakt's calendar for newly aired
+    /// episodes whose ids the stored episode numbering lacks.
+    #[serde(default)]
+    pub trakt_numbering_refresh: NumberingRefresh,
 }
 
 fn default_trakt_sync_minutes() -> u32 {
     15
+}
+
+/// How often the startup sync refreshes Trakt's episode numbering of airing
+/// shows (Preferences → Tracking).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NumberingRefresh {
+    #[default]
+    EveryStart,
+    Daily,
+    Weekly,
+    Never,
+}
+
+impl NumberingRefresh {
+    pub const ALL: [NumberingRefresh; 4] = [
+        NumberingRefresh::EveryStart,
+        NumberingRefresh::Daily,
+        NumberingRefresh::Weekly,
+        NumberingRefresh::Never,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NumberingRefresh::EveryStart => "At every start",
+            NumberingRefresh::Daily => "Once a day",
+            NumberingRefresh::Weekly => "Once a week",
+            NumberingRefresh::Never => "Never",
+        }
+    }
+}
+
+/// An unknown value (a newer version's) reads as the default instead of
+/// failing the whole settings file.
+impl<'de> Deserialize<'de> for NumberingRefresh {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Ok(match String::deserialize(deserializer)?.as_str() {
+            "daily" => NumberingRefresh::Daily,
+            "weekly" => NumberingRefresh::Weekly,
+            "never" => NumberingRefresh::Never,
+            _ => NumberingRefresh::EveryStart,
+        })
+    }
 }
 
 impl Default for TrackingSettings {
@@ -533,6 +582,7 @@ impl Default for TrackingSettings {
             trakt_client_id: String::new(),
             trakt_live: false,
             trakt_sync_minutes: default_trakt_sync_minutes(),
+            trakt_numbering_refresh: NumberingRefresh::default(),
         }
     }
 }
@@ -550,6 +600,10 @@ pub struct HomeSettings {
     /// (Emby has none for series); off leaves it out of their filters.
     #[serde(default)]
     pub series_in_progress: bool,
+    /// Each episode's overview under its card in a TV library's Episodes
+    /// grid (the toggle in the grid's bar).
+    #[serde(default)]
+    pub episode_summaries: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -975,16 +1029,29 @@ impl Default for FrameGenSettings {
     }
 }
 
+/// True for a valid SVP socket path (abstract `@` sockets are rejected
+/// because any local user can connect to them).
+pub fn is_valid_svp_socket(socket: &str) -> bool {
+    !socket.trim().starts_with('@')
+}
+
 impl FrameGenSettings {
     pub fn auto_start_svp(&self) -> bool {
         self.auto_start_svp
             .unwrap_or_else(crate::gamescope::detected)
     }
 
-    /// The configured socket, falling back to the default when blank.
+    /// The configured socket, falling back to the default when blank or
+    /// invalid (an abstract `@` socket).
     pub fn socket(&self) -> &str {
         match self.svp_socket.trim() {
             "" => DEFAULT_SVP_SOCKET,
+            socket if !is_valid_svp_socket(socket) => {
+                tracing::warn!(
+                    "ignoring abstract SVP socket {socket:?}; using {DEFAULT_SVP_SOCKET}"
+                );
+                DEFAULT_SVP_SOCKET
+            }
             socket => socket,
         }
     }
@@ -1161,6 +1228,44 @@ mod tests {
     }
 
     #[test]
+    fn home_without_episode_summaries_loads_off() {
+        let settings: super::Settings =
+            toml::from_str("[home]\nseries_in_progress = true\n").unwrap();
+        assert!(!settings.home.episode_summaries);
+        assert!(settings.home.series_in_progress);
+    }
+
+    #[test]
+    fn numbering_refresh_serde() {
+        use super::NumberingRefresh;
+        let missing: super::Settings = toml::from_str("[tracking]\ntrakt = false\n").unwrap();
+        assert_eq!(
+            missing.tracking.trakt_numbering_refresh,
+            NumberingRefresh::EveryStart
+        );
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Wrap {
+            every: NumberingRefresh,
+        }
+        let names = ["every_start", "daily", "weekly", "never"];
+        for (every, name) in NumberingRefresh::ALL.into_iter().zip(names) {
+            let text = toml::to_string(&Wrap { every }).unwrap();
+            assert_eq!(text.trim(), format!("every = \"{name}\""));
+            let back: Wrap = toml::from_str(&text).unwrap();
+            assert_eq!(back.every, every);
+        }
+        let unknown: super::Settings = toml::from_str(
+            "[tracking]\ntrakt_numbering_refresh = \"hourly\"\ntrakt_sync_minutes = 5\n",
+        )
+        .unwrap();
+        assert_eq!(
+            unknown.tracking.trakt_numbering_refresh,
+            NumberingRefresh::EveryStart
+        );
+        assert_eq!(unknown.tracking.trakt_sync_minutes, 5);
+    }
+
+    #[test]
     fn storage_defaults_when_missing() {
         let settings: super::Settings = toml::from_str("").unwrap();
         assert_eq!(settings.storage.image_cache_mb, 2048);
@@ -1305,6 +1410,25 @@ mod tests {
         // Untouched sections still get their defaults.
         assert_eq!(parsed.audio.preferred_language, "eng");
         assert_eq!(parsed.playback.mode, PlaybackMode::DirectPlayPreferred);
+    }
+
+    #[test]
+    fn svp_socket_rejects_abstract_prefix() {
+        assert!(is_valid_svp_socket("/tmp/mpvsocket"));
+        assert!(is_valid_svp_socket("mpvpipe"));
+        assert!(is_valid_svp_socket(""));
+        assert!(!is_valid_svp_socket("@mpvsocket"));
+        assert!(!is_valid_svp_socket("  @mpvsocket"));
+
+        let mut fg = FrameGenSettings {
+            svp_socket: "@mpvsocket".into(),
+            ..Default::default()
+        };
+        assert_eq!(fg.socket(), DEFAULT_SVP_SOCKET);
+        fg.svp_socket = "  ".into();
+        assert_eq!(fg.socket(), DEFAULT_SVP_SOCKET);
+        fg.svp_socket = "/run/user/1000/mpvsocket".into();
+        assert_eq!(fg.socket(), "/run/user/1000/mpvsocket");
     }
 
     #[test]

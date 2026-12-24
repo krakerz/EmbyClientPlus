@@ -169,11 +169,14 @@ pub fn handle(window: &adw::ApplicationWindow, ui: Option<&Ui>, pad: Pad, repeat
         }
         Action::Search if page_free => {
             if let Some(ui) = ui {
-                ui.start_search();
-                if crate::osk::available() {
-                    // The field slides in (a revealer): its rect is only
-                    // right once that's done.
-                    let window = window.downgrade();
+                let osk = crate::osk::available();
+                let window = window.downgrade();
+                ui.start_search(move || {
+                    if !osk {
+                        return;
+                    }
+                    // The field slides in (a revealer, started just now):
+                    // its rect is only right once that's done.
                     glib::timeout_add_local_once(
                         std::time::Duration::from_millis(300),
                         move || {
@@ -185,7 +188,7 @@ pub fn handle(window: &adw::ApplicationWindow, ui: Option<&Ui>, pad: Pad, repeat
                             }
                         },
                     );
-                }
+                });
             }
         }
         Action::Preferences if ui.is_some() && page_free => {
@@ -292,8 +295,9 @@ fn leave_pad_mode(window: &gtk::Window) {
 
 const POINTER_WATCH_KEY: &str = "embyclientplus-pointer-watch";
 
-/// Ends pad mode when the pointer really moves over `widget` (the window,
-/// or a popover: those have their own surface and don't pass events on).
+/// Ends pad mode when the pointer really moves over `widget`: the window, a
+/// popover (its own surface doesn't pass events on) or an open dialog (the
+/// window's own controllers get no pointer events while one is open).
 /// GTK also sends motion when a widget appears under a resting pointer, so
 /// the first event only records a position and small jitters are ignored.
 fn watch_pointer(widget: &gtk::Widget) {
@@ -330,8 +334,13 @@ fn watch_pointer(widget: &gtk::Widget) {
 const LAST_FOCUS_KEY: &str = "embyclientplus-last-focus";
 
 /// Remembers, per page, the widget last focused there, for
-/// [`restore_focus`].
+/// [`restore_focus`]. Popovers and dialogs get their pointer watch here.
 pub fn track_focus(window: &adw::ApplicationWindow) {
+    window.connect_visible_dialog_notify(|window| {
+        if let Some(dialog) = window.visible_dialog() {
+            watch_pointer(dialog.upcast_ref());
+        }
+    });
     let debug = std::env::var_os("EMBYCLIENTPLUS_DEBUG_FOCUS").is_some();
     window.connect_focus_widget_notify(move |window| {
         let focus = gtk::prelude::GtkWindowExt::focus(window);

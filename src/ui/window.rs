@@ -22,6 +22,12 @@ const CSS: &str = "
 gridview.poster-grid > child {
     padding: 6px 6px 12px 6px;
 }
+/* Three lines, used or not (3px: each line may round up). In CSS because
+   the widget's own `min-lines` ignores the line height. */
+.card-overview {
+    line-height: 140%;
+    min-height: calc(4.2em + 3px);
+}
 /* The A-Z jump strip beside a name-sorted grid: small, tight letters. */
 .az-strip button.az-letter {
     min-width: 0;
@@ -324,6 +330,8 @@ pub fn shut_down(window: &gtk::Window) {
 
 /// After a termination signal, the longest a clean shutdown may take.
 const SHUTDOWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+/// When the termination signal came: the quit sync only gets what is left of the deadline.
+static SIGNALLED_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 /// Steam's "Exit game", a logout or Ctrl+C: shut down as if the window
 /// were closed (final playback report, SVP Manager stopped).
@@ -333,6 +341,7 @@ pub(super) fn install_shutdown_handler(window: &adw::ApplicationWindow) {
         if !termination_requested().await {
             return;
         }
+        let _ = SIGNALLED_AT.set(std::time::Instant::now());
         tracing::info!("termination signal: shutting down");
         glib::MainContext::default().invoke(|| {
             if let Some(window) = SHUTDOWN_WINDOW.with(|slot| slot.borrow().upgrade()) {
@@ -417,6 +426,48 @@ fn pointer_used(state: &State) {
     {
         state.player_page.refresh_hints();
     }
+}
+
+const POINTER_USE_KEY: &str = "embyclientplus-pointer-use";
+
+/// Mouse or touch input over `widget` (the window, or an open dialog: the
+/// window's own controllers get no pointer events while one is open) hides
+/// the legend until the controller is used again. Motion events also come
+/// without the pointer moving (layout changes), so only real movement counts.
+fn watch_pointer_use(widget: &gtk::Widget, state: &Rc<State>) {
+    // SAFETY: this key is only ever stored and read as `()`.
+    if unsafe { widget.data::<()>(POINTER_USE_KEY) }.is_some() {
+        return;
+    }
+    // SAFETY: see above.
+    unsafe { widget.set_data(POINTER_USE_KEY, ()) };
+    let pointer_moved = gtk::EventControllerMotion::new();
+    pointer_moved.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let last_position = std::cell::Cell::new(None::<(f64, f64)>);
+    pointer_moved.connect_motion({
+        let state = Rc::downgrade(state);
+        move |_, x, y| {
+            let moved = last_position
+                .replace(Some((x, y)))
+                .is_some_and(|(px, py)| (x - px).abs() + (y - py).abs() > POINTER_JITTER);
+            if moved && let Some(state) = state.upgrade() {
+                pointer_used(&state);
+            }
+        }
+    });
+    widget.add_controller(pointer_moved);
+    let clicked = gtk::GestureClick::new();
+    clicked.set_button(0);
+    clicked.set_propagation_phase(gtk::PropagationPhase::Capture);
+    clicked.connect_pressed({
+        let state = Rc::downgrade(state);
+        move |_, _, _, _| {
+            if let Some(state) = state.upgrade() {
+                pointer_used(&state);
+            }
+        }
+    });
+    widget.add_controller(clicked);
 }
 
 const SVP_POLL: std::time::Duration = std::time::Duration::from_millis(250);
@@ -560,42 +611,16 @@ pub fn build(app: &adw::Application, player: Player) -> adw::ApplicationWindow {
             }
         }
     });
-    // Mouse or touch input hides the legend until the controller is used
-    // again. Motion events also come without the pointer moving (layout
-    // changes), so only real movement counts.
-    let pointer_moved = gtk::EventControllerMotion::new();
-    pointer_moved.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let last_position = std::cell::Cell::new(None::<(f64, f64)>);
-    pointer_moved.connect_motion({
-        let state = Rc::downgrade(&state);
-        move |_, x, y| {
-            let moved = last_position
-                .replace(Some((x, y)))
-                .is_some_and(|(px, py)| (x - px).abs() + (y - py).abs() > POINTER_JITTER);
-            if moved && let Some(state) = state.upgrade() {
-                pointer_used(&state);
-            }
-        }
-    });
-    window.add_controller(pointer_moved);
-    let clicked = gtk::GestureClick::new();
-    clicked.set_button(0);
-    clicked.set_propagation_phase(gtk::PropagationPhase::Capture);
-    clicked.connect_pressed({
-        let state = Rc::downgrade(&state);
-        move |_, _, _, _| {
-            if let Some(state) = state.upgrade() {
-                pointer_used(&state);
-            }
-        }
-    });
-    window.add_controller(clicked);
+    watch_pointer_use(window.upcast_ref(), &state);
     super::drag_scroll::attach(&window);
     attach_search_key(&window, &state);
     window.connect_visible_dialog_notify({
         let state = Rc::downgrade(&state);
-        move |_| {
+        move |window| {
             if let Some(state) = state.upgrade() {
+                if let Some(dialog) = window.visible_dialog() {
+                    watch_pointer_use(dialog.upcast_ref(), &state);
+                }
                 state.refresh_legend();
                 if state
                     .ui
@@ -610,7 +635,9 @@ pub fn build(app: &adw::Application, player: Player) -> adw::ApplicationWindow {
     });
     window.connect_close_request({
         let state = state.clone();
-        move |_| {
+        move |window| {
+            // The flush started by the stop below gives way to the quit sync.
+            crate::tracking::tracker::get().begin_quit();
             if let Some(ui) = state.ui.borrow().as_ref() {
                 ui.stop_playback_and_wait();
             }
@@ -627,8 +654,15 @@ pub fn build(app: &adw::Application, player: Player) -> adw::ApplicationWindow {
                 tracing::warn!("{e:#}");
             }
             crate::svp::stop_started();
-            // Queued tracking updates wait for this (bounded; logs what it did).
-            crate::tracking::tracker::get().flush_on_quit();
+            // Queued tracking updates go out with the window already hidden; after a
+            // termination signal only within what is left of its deadline.
+            window.set_visible(false);
+            gtk::prelude::WidgetExt::display(window).flush();
+            let since_signal = SIGNALLED_AT.get().map(std::time::Instant::elapsed);
+            crate::tracking::tracker::get().flush_on_quit(crate::tracking::tracker::quit_budget(
+                since_signal,
+                SHUTDOWN_DEADLINE,
+            ));
             glib::Propagation::Proceed
         }
     });
@@ -899,8 +933,14 @@ fn attach_search_key(window: &adw::ApplicationWindow, state: &Rc<State>) {
                 return glib::Propagation::Proceed;
             }
             super::legend::keyboard_used();
-            ui.start_search();
-            state.refresh_legend();
+            // The legend doesn't follow focus changes: refresh it once the
+            // field has the focus.
+            let state = Rc::downgrade(&state);
+            ui.start_search(move || {
+                if let Some(state) = state.upgrade() {
+                    state.refresh_legend();
+                }
+            });
             glib::Propagation::Stop
         }
     });

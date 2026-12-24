@@ -211,7 +211,9 @@ Making one takes a minute and is free.
 
 Changing the Client ID logs you out of Trakt. To spare your quota, watched episodes are queued and
 sent together (every 15 minutes by default, or only when you quit; **Send updates**), and the live
-"watching now" status is off unless you turn on **Show 'watching now' on Trakt**.
+"watching now" status is off unless you turn on **Show 'watching now' on Trakt**. At startup the app
+checks Trakt's calendar for newly aired episodes of your shows and refreshes their episode numbering
+(**Refresh episode numbering**: at every start, once a day, once a week or never).
 
 Plays made before you connected Trakt are added once with **Sync whole library to Trakt** (Preferences
 → Tracking → Trakt); only what Trakt lacks is sent, and from then on new plays, also from other apps,

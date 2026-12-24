@@ -45,6 +45,9 @@ pub const SORT_DESCENDING: &str = "ecp-sort-descending-symbolic";
 pub const RESET: &str = "ecp-reset-symbolic";
 pub const CONTROLLER: &str = "ecp-controller-symbolic";
 pub const SETTINGS: &str = "ecp-settings-symbolic";
+/// A series page's own settings: sliders, so it isn't taken for the
+/// Preferences gear next to it.
+pub const SERIES_SETTINGS: &str = QUALITY;
 pub const ALBUMS: &str = "ecp-albums-symbolic";
 pub const ARTISTS: &str = "ecp-artists-symbolic";
 pub const SONGS: &str = "ecp-songs-symbolic";
@@ -71,6 +74,8 @@ pub const COLLAPSE: &str = "ecp-collapse-symbolic";
 pub const SLEEP: &str = "ecp-sleep-symbolic";
 pub const FILTER: &str = "ecp-filter-symbolic";
 pub const UPCOMING: &str = "ecp-upcoming-symbolic";
+pub const SYNC: &str = "ecp-sync-symbolic";
+pub const SUMMARIES: &str = "ecp-summaries-symbolic";
 /// PlayStation face-button badges for the controller legend (data/icons/).
 pub const PAD_CROSS: &str = "ecp-pad-cross-symbolic";
 pub const PAD_CIRCLE: &str = "ecp-pad-circle-symbolic";

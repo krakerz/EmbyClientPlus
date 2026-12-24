@@ -11,7 +11,7 @@ use gtk::{gio, glib};
 
 use super::card::Shape;
 use super::library::{grid, load_pages};
-use super::{Ui, add_home_button, icons, search_names};
+use super::{Ui, add_header_buttons, icons, search_names};
 use crate::emby::browse::ItemQuery;
 use crate::runtime::spawn_tokio;
 
@@ -125,7 +125,7 @@ pub fn page(ui: &Ui, term: &str) -> adw::NavigationPage {
                 .build(),
         )
         .build();
-    add_home_button(&header);
+    add_header_buttons(&header);
 
     let results = adw::ViewStack::new();
     let tabs: Rc<Vec<Tab>> = Rc::new(
@@ -403,7 +403,15 @@ fn load_tab(
             let name_types = search_names::matching_types(types);
             if name_types.is_empty() {
                 // One page is plenty for search.
-                load_pages(ui, &tab.store, query, RESULT_LIMIT, still_wanted, found);
+                load_pages(
+                    ui,
+                    &tab.store,
+                    query,
+                    RESULT_LIMIT,
+                    still_wanted,
+                    found,
+                    None,
+                );
             } else {
                 load_with_name_matches(ui, tab, query, name_types, still_wanted, found);
             }

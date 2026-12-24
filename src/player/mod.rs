@@ -598,6 +598,10 @@ impl Player {
         if enabled {
             self.switch_hwdec(HWDEC_DIRECT, HWDEC_COPY);
             let result = self.set("input-ipc-server", socket);
+            #[cfg(unix)]
+            if result.is_ok() {
+                secure_ipc_socket(socket.to_string());
+            }
             diag::log_config(self.mpv, "SVP on");
             result
         } else {
@@ -964,6 +968,65 @@ fn disconnect_ipc_clients(name: &str) -> usize {
     count
 }
 
+/// Checks whether an IPC socket path belongs to us and is actually a socket.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocketOwnership {
+    Ours,
+    Other,
+}
+
+#[cfg(unix)]
+fn check_socket_ownership(is_socket: bool, owner_uid: u32, our_uid: u32) -> SocketOwnership {
+    if is_socket && owner_uid == our_uid {
+        SocketOwnership::Ours
+    } else {
+        SocketOwnership::Other
+    }
+}
+
+/// Polls off the GTK thread until mpv binds `socket`, then restricts it to
+/// 0600 if it is a socket we own (never deletes a path we don't own).
+#[cfg(unix)]
+fn secure_ipc_socket(socket: String) {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    if socket.is_empty() || socket.starts_with('@') {
+        return;
+    }
+    std::thread::spawn(move || {
+        let path = std::path::Path::new(&socket);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let meta = loop {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) => break meta,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => {
+                    tracing::debug!("SVP socket {socket} did not appear: {e}");
+                    return;
+                }
+            }
+        };
+        // SAFETY: geteuid has no preconditions and always succeeds.
+        let our_uid = unsafe { libc::geteuid() };
+        match check_socket_ownership(meta.file_type().is_socket(), meta.uid(), our_uid) {
+            SocketOwnership::Ours => {
+                if let Err(e) =
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                {
+                    tracing::warn!("could not chmod 0600 SVP socket {socket}: {e}");
+                }
+            }
+            SocketOwnership::Other => {
+                tracing::warn!(
+                    "SVP socket path is owned by someone else; SVP won't work ({socket})"
+                );
+            }
+        }
+    });
+}
+
 /// Shuts down every socket in this process whose local address is
 /// `path`: the IPC connections mpv accepted on it. mpv's client thread
 /// then sees EOF and drops the client. Returns how many were shut down.
@@ -1231,6 +1294,24 @@ mod tests {
         let out_w = 1080. * 2.389;
         let zoom = padding_zoom((1920., 1080.), (out_w, 1080.), (1280., 720.));
         assert!((scale(zoom) - 2.389 / (16. / 9.)).abs() < 1e-9);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_ownership_requires_socket_and_our_uid() {
+        use super::{SocketOwnership, check_socket_ownership};
+        assert_eq!(
+            check_socket_ownership(true, 1000, 1000),
+            SocketOwnership::Ours
+        );
+        assert_eq!(
+            check_socket_ownership(true, 1001, 1000),
+            SocketOwnership::Other
+        );
+        assert_eq!(
+            check_socket_ownership(false, 1000, 1000),
+            SocketOwnership::Other
+        );
     }
 
     #[test]

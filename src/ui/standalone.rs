@@ -514,5 +514,5 @@ fn handlers(state: &Rc<State>) -> Handlers {
 }
 
 fn toast(state: &State, message: &str) {
-    state.toasts.add_toast(adw::Toast::new(message));
+    state.toasts.add_toast(crate::ui::make_toast(message));
 }

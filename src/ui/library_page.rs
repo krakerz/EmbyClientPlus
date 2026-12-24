@@ -436,7 +436,7 @@ fn toolbar_page(
     header: &adw::HeaderBar,
     content: &impl IsA<gtk::Widget>,
 ) -> adw::NavigationPage {
-    super::add_home_button(header);
+    super::add_header_buttons(header);
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(header);
     toolbar.set_content(Some(content));
@@ -779,7 +779,15 @@ fn sortable_grid(ui: &Ui, base: ItemQuery) -> gtk::Box {
 }
 
 fn sortable_grid_of(ui: &Ui, mut base: ItemQuery, shape: Shape) -> gtk::Box {
-    let (grid, store) = library::grid(ui, shape);
+    let settings = crate::config::Settings::load().unwrap_or_default();
+    // Episode grids can show each episode's summary under its card.
+    let episodes = base.include_types == Some("Episode");
+    let summaries_on = Rc::new(Cell::new(settings.home.episode_summaries));
+    let (grid, store) = if episodes {
+        library::grid_with_summaries(ui, shape, summaries_on.clone())
+    } else {
+        library::grid(ui, shape)
+    };
     // The A-Z strip files items by their sort name.
     base.extra_fields = base.extra_fields.or(Some("SortName"));
     let count = gtk::Label::builder()
@@ -789,10 +797,7 @@ fn sortable_grid_of(ui: &Ui, mut base: ItemQuery, shape: Shape) -> gtk::Box {
     // TV's "In Progress" is worked out from the episodes (see
     // `reload_grid`); Preferences can leave it out.
     let series = base.include_types.is_some_and(|t| t.contains("Series"));
-    let series_in_progress = crate::config::Settings::load()
-        .unwrap_or_default()
-        .home
-        .series_in_progress;
+    let series_in_progress = settings.home.series_in_progress;
     let filters: Rc<Vec<(&'static str, Option<&'static str>)>> = Rc::new(
         FILTERS
             .into_iter()
@@ -824,6 +829,9 @@ fn sortable_grid_of(ui: &Ui, mut base: ItemQuery, shape: Shape) -> gtk::Box {
     bar.append(&filter);
     bar.append(&sort);
     bar.append(&descending);
+    if episodes {
+        bar.append(&summaries_toggle(&grid, summaries_on));
+    }
     let scrolled = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .child(&grid)
@@ -968,6 +976,46 @@ fn sortable_grid_of(ui: &Ui, mut base: ItemQuery, shape: Shape) -> gtk::Box {
     }
     reload();
     root
+}
+
+/// The Episodes grid's toggle for the summaries under its cards, saved for
+/// every Episodes grid.
+fn summaries_toggle(grid: &gtk::GridView, on: Rc<Cell<bool>>) -> gtk::ToggleButton {
+    let button = gtk::ToggleButton::builder()
+        .icon_name(crate::ui::icons::SUMMARIES)
+        .tooltip_text("Episode summaries")
+        .active(on.get())
+        .build();
+    button.connect_toggled(glib::clone!(
+        #[weak]
+        grid,
+        #[strong]
+        on,
+        move |button| {
+            let active = button.is_active();
+            // Already in step (`map` below): nothing to save.
+            if on.replace(active) != active {
+                library::show_summaries(&grid, active);
+                super::preferences::save(|s| s.home.episode_summaries = active);
+            }
+        }
+    ));
+    // Another Episodes grid may have switched them while this one was
+    // further back in the navigation.
+    button.connect_map(glib::clone!(
+        #[weak]
+        grid,
+        move |button| {
+            let saved = crate::config::Settings::load()
+                .map(|settings| settings.home.episode_summaries)
+                .unwrap_or_default();
+            if on.replace(saved) != saved {
+                library::show_summaries(&grid, saved);
+                button.set_active(saved);
+            }
+        }
+    ));
+    button
 }
 
 /// What the Filters popover and its button share.
@@ -1405,6 +1453,8 @@ fn load_query(
     current: u64,
 ) {
     let still_current = generation.clone();
+    // The count sits on the grid's page: the first page waits for its slide.
+    let settle_on = count.clone().upcast();
     let count = count.downgrade();
     library::load_pages(
         ui,
@@ -1417,6 +1467,7 @@ fn load_query(
                 count.set_label(&items_label(total));
             }
         },
+        Some(settle_on),
     );
 }
 

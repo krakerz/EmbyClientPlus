@@ -86,11 +86,13 @@ jobs:
       save-cache: true
 
   # PRs only restore main's caches. When main reused a PR build it compiled
-  # nothing, so refresh the caches here, but only the ones whose key is missing
-  # (Cargo.lock / toolchain / libmpv inputs changed). Not needed by release.
+  # nothing, so refresh the caches here, after the release (a failed release
+  # warms nothing), and only the ones whose key is missing (Cargo.lock /
+  # toolchain / libmpv inputs changed).
   warm-cache:
-    needs: find-build
-    if: needs.find-build.outputs.run-id != ''
+    needs: [find-build, release]
+    # !cancelled(): `build` is skipped on this path, which would skip this job too
+    if: ${{ !cancelled() && needs.find-build.outputs.run-id != '' && needs.release.result == 'success' }}
     permissions:
       contents: read
     uses: ./.github/workflows/ci-build.yml
@@ -327,8 +329,8 @@ jobs:
           } >> release-notes.md
 
       # The compat AppImage ships only when it was built and passed on every
-      # old distro; otherwise it is dropped, also from a draft an earlier
-      # push of this version already put it in.
+      # old distro; otherwise it is dropped (with its signature), also from a
+      # draft an earlier push of this version already put it in.
       - name: Compat AppImage gate
         if: steps.gate.outputs.released == 'false'
         env:
@@ -348,11 +350,42 @@ jobs:
             echo "::warning::compat AppImage tests ended as '$result'; releasing without it"
           fi
           gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
-            --jq ".[] | select(.draft and .tag_name == \"$version\") | .assets[] | select(.name | endswith(\"-x86_64-compat.AppImage\")) | .id" |
+            --jq ".[] | select(.draft and .tag_name == \"$version\") | .assets[] | select(.name | endswith(\"-x86_64-compat.AppImage\") or endswith(\"-x86_64-compat.AppImage.sig\")) | .id" |
             while read -r id; do
               gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id" ||
                 echo "::warning::couldn't delete the earlier compat asset $id from the draft"
             done
+
+      # Every asset gets `<asset>.sig`, a raw Ed25519 signature: the in-app
+      # updater installs nothing that doesn't verify against
+      # packaging/release-signing.pub, so an unsigned release can't happen.
+      - name: Sign the release assets
+        if: steps.gate.outputs.released == 'false'
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "$RELEASE_SIGNING_KEY" ]; then
+            echo "::error::the RELEASE_SIGNING_KEY secret is empty; releases must be signed, or the in-app updater can't install them"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/release-signing.pem"
+          pub="$RUNNER_TEMP/release-signing.pub.pem"
+          trap 'rm -f "$key" "$pub"' EXIT
+          (umask 077 && printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key")
+          if [ "$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | base64)" != "$(tr -d '[:space:]' < packaging/release-signing.pub)" ]; then
+            echo "::error::RELEASE_SIGNING_KEY isn't the private half of packaging/release-signing.pub"
+            exit 1
+          fi
+          openssl pkey -in "$key" -pubout -out "$pub"
+          shopt -s nullglob
+          for asset in artifacts/*-linux-x86_64.tar.gz artifacts/*.AppImage artifacts/*-steam-library.zip artifacts/*-windows-x86_64.zip artifacts/*-macos-arm64.zip; do
+            openssl pkeyutl -sign -inkey "$key" -rawin -in "$asset" -out "$asset.sig"
+            openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in "$asset" -sigfile "$asset.sig"
+            if [ "$(stat -c %s "$asset.sig")" -ne 64 ]; then
+              echo "::error::$(basename "$asset").sig isn't a 64-byte Ed25519 signature"
+              exit 1
+            fi
+          done
 
       - name: Draft release
         if: steps.gate.outputs.released == 'false'
@@ -368,3 +401,4 @@ jobs:
             artifacts/*-steam-library.zip
             artifacts/*-windows-x86_64.zip
             artifacts/*-macos-arm64.zip
+            artifacts/*.sig

@@ -26,11 +26,12 @@ pub enum Shape {
 impl Shape {
     /// The shape for Continue Watching / Next Up, per Preferences.
     pub fn for_episodes() -> Shape {
-        match crate::config::Settings::load()
-            .unwrap_or_default()
-            .home
-            .episode_art
-        {
+        Self::episodes_from(&crate::config::Settings::load().unwrap_or_default())
+    }
+
+    /// [`Shape::for_episodes`] from settings already loaded.
+    pub fn episodes_from(settings: &crate::config::Settings) -> Shape {
+        match settings.home.episode_art {
             crate::config::EpisodeArt::Episode => Shape::Landscape,
             crate::config::EpisodeArt::Series => Shape::SeriesLandscape,
         }
@@ -66,6 +67,9 @@ pub struct Card {
     watched: gtk::Image,
     /// On the picture's corner: the title is downloaded.
     downloaded: gtk::Image,
+    /// The item's overview under the details line, only on cards made by
+    /// [`Card::with_overview`].
+    overview: Option<gtk::Inscription>,
 }
 
 impl Card {
@@ -147,7 +151,31 @@ impl Card {
             unplayed,
             watched,
             downloaded,
+            overview: None,
         }
+    }
+
+    /// A card with a hidden overview under its details line (see
+    /// [`Card::set_overview`]).
+    pub fn with_overview(shape: Shape) -> Self {
+        let mut card = Self::new(shape);
+        // Not a label: an inscription's size never follows its text. The
+        // `card-overview` CSS makes it three lines tall, so all grid rows are
+        // equally tall, whatever their summaries' length.
+        let overview = gtk::Inscription::builder()
+            .xalign(0.0)
+            .yalign(0.0)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .text_overflow(gtk::InscriptionOverflow::EllipsizeEnd)
+            .min_chars(1)
+            .nat_chars(1)
+            .margin_top(2)
+            .css_classes(["dim-label", "caption", "card-overview"])
+            .visible(false)
+            .build();
+        card.root.append(&overview);
+        card.overview = Some(overview);
+        card
     }
 
     pub fn from_root(root: &gtk::Box) -> Self {
@@ -162,6 +190,7 @@ impl Card {
         let subtitle: gtk::Label = child(details.first_child());
         let unplayed: gtk::Label = child(subtitle.next_sibling());
         let watched: gtk::Image = child(unplayed.next_sibling());
+        let overview = details.next_sibling().and_downcast::<gtk::Inscription>();
         Card {
             root: root.clone(),
             picture,
@@ -173,6 +202,25 @@ impl Card {
             unplayed,
             watched,
             downloaded,
+            overview,
+        }
+    }
+
+    /// Fills the overview with `item`'s summary, shown when `on`.
+    /// Kept out of [`Card::bind`], which redraws cards in place.
+    pub fn set_overview(&self, item: &BaseItem, on: bool) {
+        if let Some(overview) = &self.overview {
+            let markup = item.overview.as_deref().and_then(summary_markup);
+            overview.set_markup(Some(markup.as_deref().unwrap_or_default()));
+            self.show_overview(on);
+        }
+    }
+
+    /// Shows or hides the overview filled in by [`Card::set_overview`]. An
+    /// empty one keeps its space, so the rows stay even.
+    pub fn show_overview(&self, on: bool) {
+        if let Some(overview) = &self.overview {
+            overview.set_visible(on);
         }
     }
 
@@ -204,11 +252,7 @@ impl Card {
             .set_visible(!subtitle.is_empty() || self.unplayed.is_visible() || played);
         self.placeholder
             .set_icon_name(Some(crate::ui::icons::placeholder(&item.item_type)));
-        let (image, width) = match shape {
-            Shape::Poster | Shape::Person | Shape::Square => (item.poster(), 300),
-            Shape::Landscape => (item.landscape().or_else(|| item.poster()), 520),
-            Shape::SeriesLandscape => (item.series_landscape().or_else(|| item.poster()), 520),
-        };
+        let (image, width) = card_image(item, shape);
         if image.is_none() && item.is_folder() {
             folder_cover(ui, &self.picture, &item.id, width);
         } else {
@@ -248,19 +292,29 @@ fn attach(
     in_place: bool,
 ) {
     let item = std::rc::Rc::new(item);
+    // Whether a menu opened: libraries have none, and then the press stays
+    // unclaimed.
     let open = {
         let ui = ui.downgrade();
         let widget = widget.as_ref().downgrade();
         move || {
-            if let (Some(ui), Some(widget), Some(item)) = (ui.upgrade(), widget.upgrade(), item()) {
-                show_menu_with(&ui, &widget, &item, in_place);
+            let (Some(ui), Some(widget), Some(item)) = (ui.upgrade(), widget.upgrade(), item())
+            else {
+                return false;
+            };
+            if item.is_library() {
+                return false;
             }
+            show_menu_with(&ui, &widget, &item, in_place);
+            true
         }
     };
     let open = std::rc::Rc::new(open);
     super::set_menu_opener(widget.as_ref(), {
         let open = open.clone();
-        move |()| open()
+        move |()| {
+            open();
+        }
     });
     let right_click = gtk::GestureClick::builder()
         .button(gtk::gdk::BUTTON_SECONDARY)
@@ -268,15 +322,17 @@ fn attach(
     right_click.connect_pressed({
         let open = open.clone();
         move |gesture, _, _, _| {
-            gesture.set_state(gtk::EventSequenceState::Claimed);
-            open();
+            if open() {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
         }
     });
     widget.add_controller(right_click);
     let long_press = gtk::GestureLongPress::new();
     long_press.connect_pressed(move |gesture, _, _| {
-        gesture.set_state(gtk::EventSequenceState::Claimed);
-        open();
+        if open() {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+        }
     });
     widget.add_controller(long_press);
 }
@@ -530,14 +586,26 @@ pub fn button(
         .css_classes(["flat", "card-button"])
         .build();
     button.connect_clicked(move |_| on_click());
-    let target = item.clone();
-    attach_menu(ui, &button, move || Some(target.clone()));
+    // No opener at all for a library, so the controller's X finds none.
+    if !item.is_library() {
+        let target = item.clone();
+        attach_menu(ui, &button, move || Some(target.clone()));
+    }
     button
+}
+
+/// The artwork a card shows and the width to request it at.
+pub(super) fn card_image(item: &BaseItem, shape: Shape) -> (Option<ImageRef>, u32) {
+    match shape {
+        Shape::Poster | Shape::Person | Shape::Square => (item.poster(), 300),
+        Shape::Landscape => (item.landscape().or_else(|| item.poster()), 520),
+        Shape::SeriesLandscape => (item.series_landscape().or_else(|| item.poster()), 520),
+    }
 }
 
 /// Title and secondary line for a card: episodes show their series name
 /// over "S1:E4 · Name"; everything else shows its name over the year.
-fn labels(item: &BaseItem, shape: Shape) -> (String, String) {
+pub(super) fn labels(item: &BaseItem, shape: Shape) -> (String, String) {
     if item.item_type == "Person" {
         return (item.name.clone(), item.role.clone().unwrap_or_default());
     }
@@ -560,6 +628,38 @@ fn labels(item: &BaseItem, shape: Shape) -> (String, String) {
     }
 }
 
+/// An overview as one line of escaped markup: line breaks, `<br>` tags and
+/// runs of whitespace become single spaces. `None` when there's nothing to
+/// show.
+pub(super) fn summary_markup(overview: &str) -> Option<String> {
+    let mut text = String::with_capacity(overview.len());
+    let mut rest = overview;
+    while let Some(at) = rest.find('<') {
+        text.push_str(&rest[..at]);
+        let tag = &rest[at..];
+        let br_end = tag.find('>').filter(|&end| {
+            let inner = &tag[1..end];
+            inner
+                .get(..2)
+                .is_some_and(|name| name.eq_ignore_ascii_case("br"))
+                && inner[2..].chars().all(|c| c.is_whitespace() || c == '/')
+        });
+        match br_end {
+            Some(end) => {
+                text.push(' ');
+                rest = &tag[end + 1..];
+            }
+            None => {
+                text.push('<');
+                rest = &tag[1..];
+            }
+        }
+    }
+    text.push_str(rest);
+    let plain = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!plain.is_empty()).then(|| glib::markup_escape_text(&plain).to_string())
+}
+
 fn child<T: IsA<gtk::Widget>>(widget: Option<gtk::Widget>) -> T {
     widget
         .and_then(|widget| widget.downcast().ok())
@@ -568,7 +668,7 @@ fn child<T: IsA<gtk::Widget>>(widget: Option<gtk::Widget>) -> T {
 
 #[cfg(test)]
 mod tests {
-    use super::in_progress;
+    use super::{in_progress, summary_markup};
     use crate::emby::models::{BaseItem, UserItemData};
 
     fn item(item_type: &str, played: bool, position: i64) -> BaseItem {
@@ -591,5 +691,41 @@ mod tests {
         assert!(!in_progress(&item("Movie", false, 0)));
         assert!(!in_progress(&item("Audio", false, 50)));
         assert!(!in_progress(&item("Series", false, 50)));
+    }
+
+    #[test]
+    fn summary_collapses_whitespace() {
+        assert_eq!(
+            summary_markup("  One\n\ntwo\t three\u{a0} four \r\n").as_deref(),
+            Some("One two three four")
+        );
+    }
+
+    #[test]
+    fn summary_turns_br_tags_into_spaces() {
+        assert_eq!(
+            summary_markup("One<br>two<BR/>three<br />four<br\n>five").as_deref(),
+            Some("One two three four five")
+        );
+        // Other tags and a lone `<` are text, escaped.
+        assert_eq!(
+            summary_markup("a <b>bold</b> <brave> 1 < 2").as_deref(),
+            Some("a &lt;b&gt;bold&lt;/b&gt; &lt;brave&gt; 1 &lt; 2")
+        );
+    }
+
+    #[test]
+    fn summary_empty_is_none() {
+        assert_eq!(summary_markup(""), None);
+        assert_eq!(summary_markup(" \n\t"), None);
+        assert_eq!(summary_markup("<br><br/>"), None);
+    }
+
+    #[test]
+    fn summary_escapes_markup() {
+        assert_eq!(
+            summary_markup("Tom & Jerry's \"<plan>\"").as_deref(),
+            Some("Tom &amp; Jerry&apos;s &quot;&lt;plan&gt;&quot;")
+        );
     }
 }

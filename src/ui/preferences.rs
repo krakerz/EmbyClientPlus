@@ -343,12 +343,7 @@ fn show_with(parent: &impl IsA<gtk::Widget>, server: bool) {
                     format!("Couldn't clear them: {e}")
                 }
             };
-            toasts.add_toast(
-                adw::Toast::builder()
-                    .title(glib::markup_escape_text(&message))
-                    .timeout(crate::ui::TOAST_SECONDS)
-                    .build(),
-            );
+            toasts.add_toast(crate::ui::make_toast(&message));
         }
     ));
     forget.add_suffix(&forget_button);
@@ -392,6 +387,7 @@ fn show_with(parent: &impl IsA<gtk::Widget>, server: bool) {
             .title("Logs")
             .subtitle(logs.display().to_string())
             .subtitle_selectable(true)
+            .use_markup(false)
             .build();
         let open = gtk::Button::builder()
             .label("Open Folder")
@@ -425,7 +421,7 @@ fn show_with(parent: &impl IsA<gtk::Widget>, server: bool) {
         crate::ui::icons::PICTURE,
     );
     stack.add_titled_with_icon(
-        &svp_page(parent.upcast_ref(), &settings),
+        &svp_page(parent.upcast_ref(), &settings, &toasts),
         Some("svp"),
         "SVP",
         crate::ui::icons::SVP,
@@ -492,10 +488,41 @@ fn show_with(parent: &impl IsA<gtk::Widget>, server: bool) {
             .home
             .show_more_libraries;
         if now != shown {
-            let _ = parent_widget.activate_action("home.refresh", None);
+            refresh_home(&parent_widget);
         }
     });
     dialog.present(Some(parent));
+}
+
+/// Runs Home's `home.refresh`. Its actions sit on the Home page, out of
+/// reach when the dialog was opened over another page (Start, Ctrl+, a
+/// header button): then Home is looked up in the window.
+fn refresh_home(parent: &gtk::Widget) {
+    if parent.activate_action("home.refresh", None).is_ok() {
+        return;
+    }
+    if let Some(home) = parent.root().and_then(|root| find_home(root.upcast_ref())) {
+        let _ = home.activate_action("home.refresh", None);
+    }
+}
+
+/// The page tagged "home" in the first navigation view inside `widget`
+/// that has one.
+fn find_home(widget: &gtk::Widget) -> Option<adw::NavigationPage> {
+    if let Some(home) = widget
+        .downcast_ref::<adw::NavigationView>()
+        .and_then(|nav| nav.find_page("home"))
+    {
+        return Some(home);
+    }
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        if let Some(home) = find_home(&current) {
+            return Some(home);
+        }
+        child = current.next_sibling();
+    }
+    None
 }
 
 /// Wide enough for every tab label in full, plus room on each side of the
@@ -638,12 +665,7 @@ fn storage_group(toasts: &adw::ToastOverlay) -> adw::PreferencesGroup {
         move |_| {
             super::images::clear_all_caches();
             row.set_subtitle(&cache_size_label(0));
-            toasts.add_toast(
-                adw::Toast::builder()
-                    .title("Image cache cleared")
-                    .timeout(crate::ui::TOAST_SECONDS)
-                    .build(),
-            );
+            toasts.add_toast(crate::ui::make_toast("Image cache cleared"));
         }
     ));
     group
@@ -723,7 +745,7 @@ fn downloads_group(parent: &gtk::Widget, toasts: &adw::ToastOverlay) -> adw::Pre
             };
             match chosen {
                 Some(chosen) => save(|s| s.downloads.folder = chosen),
-                None => toasts.add_toast(adw::Toast::new(
+                None => toasts.add_toast(crate::ui::make_toast(
                     "Use a full path, like /home/you/Videos or ~/Videos",
                 )),
             }
@@ -991,6 +1013,7 @@ fn video_page(settings: &Settings) -> adw::PreferencesPage {
                 "{}: one folder per group, each .glsl file (or folder of them) a preset. Read when Preferences opens.",
                 dir.display()
             ))
+            .use_markup(false)
             .build();
         let open = gtk::Button::builder()
             .label("Open Folder")
@@ -1015,7 +1038,11 @@ fn video_page(settings: &Settings) -> adw::PreferencesPage {
 }
 
 /// SVP: how the app uses SVP Manager, then SVP's own Automatic profile.
-fn svp_page(parent: &gtk::Widget, settings: &Settings) -> adw::PreferencesPage {
+fn svp_page(
+    parent: &gtk::Widget,
+    settings: &Settings,
+    toasts: &adw::ToastOverlay,
+) -> adw::PreferencesPage {
     let page = adw::PreferencesPage::builder()
         .title("SVP")
         .icon_name(crate::ui::icons::SVP)
@@ -1058,7 +1085,7 @@ fn svp_page(parent: &gtk::Widget, settings: &Settings) -> adw::PreferencesPage {
     });
     group.add(&smooth);
     group.add(&svp_folder_row(parent));
-    group.add(&svp_socket_row(settings));
+    group.add(&svp_socket_row(settings, toasts));
     #[cfg(not(target_os = "macos"))]
     group.add(&vapoursynth_row(settings));
     page.add(&group);
@@ -1591,7 +1618,7 @@ fn ask_svp_folder(anchor: &gtk::Button, row: &adw::ActionRow, reset: &gtk::Butto
 
 /// The IPC socket path SVP Manager connects to, for setups where SVP's
 /// mpv.conf was changed from /tmp/mpvsocket. Applies from the next playback.
-fn svp_socket_row(settings: &Settings) -> adw::EntryRow {
+fn svp_socket_row(settings: &Settings, toasts: &adw::ToastOverlay) -> adw::EntryRow {
     let row = adw::EntryRow::builder()
         .title("SVP socket")
         .text(settings.frame_gen.socket())
@@ -1615,10 +1642,26 @@ fn svp_socket_row(settings: &Settings) -> adw::EntryRow {
             save(|s| s.frame_gen.svp_socket = DEFAULT_SVP_SOCKET.to_string());
         }
     ));
-    row.connect_apply(|row| {
-        let socket = row.text().trim().to_string();
-        save(|s| s.frame_gen.svp_socket = socket);
-    });
+    row.connect_apply(glib::clone!(
+        #[weak]
+        toasts,
+        move |row| {
+            let socket = row.text().trim().to_string();
+            if crate::config::is_valid_svp_socket(&socket) {
+                save(|s| s.frame_gen.svp_socket = socket);
+            } else {
+                toasts.add_toast(crate::ui::make_toast(
+                    "Abstract '@' socket paths aren't allowed",
+                ));
+                let fallback = Settings::load()
+                    .unwrap_or_default()
+                    .frame_gen
+                    .socket()
+                    .to_string();
+                row.set_text(&fallback);
+            }
+        }
+    ));
     row
 }
 

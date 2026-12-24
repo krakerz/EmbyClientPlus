@@ -673,7 +673,10 @@ fn fill_libraries(
     let hidden = strings(config, "MyMediaExcludes");
     let count = views.borrow().len();
     for (index, view) in views.borrow().iter().enumerate() {
-        let row = adw::ActionRow::builder().title(&view.name).build();
+        let row = adw::ActionRow::builder()
+            .title(&view.name)
+            .use_markup(false)
+            .build();
         let on_home = gtk::Switch::builder()
             .active(!listed(&hidden, view))
             .valign(gtk::Align::Center)

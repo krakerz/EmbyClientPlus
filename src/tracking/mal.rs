@@ -9,8 +9,8 @@ use serde::Deserialize;
 use super::rules::{self, Entry, ListStatus, Plan};
 use super::tokens::{self, Tokens};
 use super::{
-    Account, BoxFuture, Direction, EntryInfo, EntryKey, LoggedOut, LoginInput, Outcome, ServiceId,
-    TrackingService, Update, http, oauth,
+    Account, BoxFuture, Direction, EntryInfo, EntryKey, HttpStatus, LoggedOut, LoginInput, Outcome,
+    ServiceId, TrackingService, Update, http, oauth,
 };
 
 pub const AUTHORIZE_URL: &str = "https://myanimelist.net/v1/oauth2/authorize";
@@ -156,11 +156,12 @@ async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
         return Ok(resp);
     }
     let body = resp.text().await.unwrap_or_default();
-    bail!(
-        "{} {status}: {}",
-        ID.label(),
-        body.chars().take(200).collect::<String>()
-    )
+    Err(HttpStatus {
+        service: ID,
+        status,
+        body: body.chars().take(200).collect(),
+    }
+    .into())
 }
 
 impl Mal {

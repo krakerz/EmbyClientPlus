@@ -146,28 +146,47 @@ fn load(ui: &Ui, view: &Rc<DetailsView>, item_id: &str) {
                     return;
                 }
                 view.item.replace(item.clone());
-                if let Some(page) = view
+                let page = view
                     .hero
                     .root
                     .ancestor(adw::NavigationPage::static_type())
-                    .and_downcast::<adw::NavigationPage>()
-                {
+                    .and_downcast::<adw::NavigationPage>();
+                if let Some(page) = &page {
                     page.set_title(&item.name);
                 }
-                // Everything below is rebuilt; the cursor comes back to its
-                // spot (or, after LB/RB, to the matching one).
-                let mark = view
-                    .episodes
-                    .ancestor(adw::NavigationPage::static_type())
-                    .and_then(|page| super::gamepad::mark_cursor(&page));
-                show(&ui, &view, &item);
-                show_episodes(&ui, &view, &item, &episodes);
-                super::hero::show_related(&ui, &view.related, &item);
-                if view.arrived_at.get().is_some() {
-                    place_cursor(&view);
-                    view.arrived_at.set(None);
-                } else if let Some(mark) = mark {
-                    mark.restore();
+                // The rebuild waits for the slide: building it mid-slide drops
+                // frames.
+                let apply = {
+                    let (weak, view) = (ui.downgrade(), view.clone());
+                    move || {
+                        let Some(ui) = weak.upgrade() else {
+                            return;
+                        };
+                        // Stepped again while it waited.
+                        if view.load_generation.get() != generation {
+                            return;
+                        }
+                        let _probe = super::frame_probe::note("details.refresh");
+                        // Everything below is rebuilt; the cursor comes back to its
+                        // spot (or, after LB/RB, to the matching one).
+                        let mark = view
+                            .episodes
+                            .ancestor(adw::NavigationPage::static_type())
+                            .and_then(|page| super::gamepad::mark_cursor(&page));
+                        show(&ui, &view, &item);
+                        show_episodes(&ui, &view, &item, &episodes);
+                        super::hero::show_related(&ui, &view.related, &item);
+                        if view.arrived_at.get().is_some() {
+                            place_cursor(&view);
+                            view.arrived_at.set(None);
+                        } else if let Some(mark) = mark {
+                            mark.restore();
+                        }
+                    }
+                };
+                match page {
+                    Some(page) => super::when_settled(&page, "details.refresh", apply),
+                    None => apply(),
                 }
             }
             Err(e) => ui.report_error("Could not load details", &e),

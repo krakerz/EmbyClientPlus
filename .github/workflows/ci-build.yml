@@ -54,9 +54,10 @@ jobs:
           lookup-only: true
           save-if: false
 
+      # Must match build-linux's key (see the comment there).
       - name: libmpv dependency versions
         id: mpvdeps
-        run: echo "hash=$(pacman -Q ffmpeg libplacebo libass | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        run: echo "hash=$( (pacman -Q ffmpeg libplacebo libass; pacman -Si mpv | grep '^Version') | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       - id: mpv
         uses: actions/cache/restore@v6
@@ -149,10 +150,12 @@ jobs:
           shared-key: pr-check
           save-if: ${{ inputs.save-cache }}
 
-      # libmpv links these by soname; a cached build against older ones breaks packaging.
+      # libmpv links its libraries by soname, so a cached build against older ones
+      # breaks packaging. Arch rebuilds its own mpv whenever one of them changes
+      # soname (libdisplay-info 0.4, 2026-12-20), so that version covers the rest.
       - name: libmpv dependency versions
         id: mpvdeps
-        run: echo "hash=$(pacman -Q ffmpeg libplacebo libass | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        run: echo "hash=$( (pacman -Q ffmpeg libplacebo libass; pacman -Si mpv | grep '^Version') | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       # Restore always, save only from main's builds (PRs never write caches).
       - name: Cache libmpv

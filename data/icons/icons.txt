@@ -73,3 +73,5 @@ ecp-history-symbolic            clock
 ecp-sleep-symbolic              moon
 ecp-filter-symbolic             funnel
 ecp-upcoming-symbolic           calendar-clock
+ecp-sync-symbolic               refresh-cw
+ecp-summaries-symbolic          text-initial

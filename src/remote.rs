@@ -19,14 +19,24 @@ impl std::fmt::Display for NeedsYtDlp {
 
 impl std::error::Error for NeedsYtDlp {}
 
+/// `url` parsed, if it's a web link (`http`/`https`): the only kind a
+/// server's metadata may hand to mpv, yt-dlp or the browser.
+fn web_url(url: &str) -> Option<reqwest::Url> {
+    reqwest::Url::parse(url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+/// Whether `url` is an `http`/`https` link.
+pub fn is_web_link(url: &str) -> bool {
+    web_url(url).is_some()
+}
+
 /// Video sites whose pages aren't streams themselves.
 fn is_web_page(url: &str) -> bool {
-    let host = url
-        .split("://")
-        .nth(1)
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let Some(host) = web_url(url).and_then(|u| u.host_str().map(str::to_ascii_lowercase)) else {
+        return false;
+    };
     ["youtube.com", "youtu.be", "vimeo.com", "dailymotion.com"]
         .iter()
         .any(|site| host == *site || host.ends_with(&format!(".{site}")))
@@ -64,8 +74,31 @@ impl Options {
     }
 }
 
-/// A stream mpv can play: direct links as they are, video-site pages
-/// through yt-dlp (blocking; run off the main thread).
+/// Network protocols a server's remote source may hand to mpv: web links
+/// plus the streaming ones `.strm` files and IPTV use. Local and special
+/// ones (`file:`, `edl:`, `av:`, `fd:` …) stay out.
+const STREAM_SCHEMES: &[&str] = &[
+    "http", "https", "rtsp", "rtsps", "rtmp", "rtmps", "rtmpe", "rtmpt", "rtmpte", "rtmpts", "rtp",
+    "srt", "udp", "mms", "mmsh", "mmst",
+];
+
+/// Whether a server may hand `url` to mpv as a remote source.
+fn is_stream_link(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| STREAM_SCHEMES.contains(&u.scheme()))
+}
+
+/// [`resolve`] for a link from the server's metadata (a trailer, a remote
+/// source): network streams only, so a server can't make mpv open
+/// `file://`, `edl://` and the like.
+pub fn resolve_link(url: &str, options: &Options) -> Result<Stream> {
+    if !is_stream_link(url) {
+        bail!("not a network stream: {url}");
+    }
+    resolve(url, options)
+}
+
+/// A stream mpv can play: direct links and local files as they are,
+/// video-site pages through yt-dlp (blocking; run off the main thread).
 pub fn resolve(url: &str, options: &Options) -> Result<Stream> {
     if !is_web_page(url) {
         return Ok(Stream {
@@ -80,6 +113,8 @@ pub fn resolve(url: &str, options: &Options) -> Result<Stream> {
         "-f",
         &format_selector(options.max_height),
         "-J",
+        // The URL is never read as an option, whatever it starts with.
+        "--",
         url,
     ]);
     // The release build has no console, so a console tool would flash one.
@@ -192,11 +227,50 @@ mod tests {
         assert!(is_web_page("https://m.youtube.com/watch?v=abc"));
         assert!(!is_web_page("https://cdn.example.com/trailer.mp4"));
         assert!(!is_web_page("https://notyoutube.com/x"));
+        assert!(!is_web_page("https://youtube.com.evil.example/x"));
         assert_eq!(
             resolve("https://cdn.example.com/t.mp4", &Options::default())
                 .unwrap()
                 .url,
             "https://cdn.example.com/t.mp4"
+        );
+    }
+
+    #[test]
+    fn only_http_links_count_as_web_links() {
+        assert!(is_web_link("https://www.youtube.com/watch?v=abc"));
+        assert!(is_web_link("http://cdn.example.com/t.mp4"));
+        for bad in [
+            "javascript://youtube.com/%0aalert(1)",
+            "file://youtube.com/etc/passwd",
+            "--exec=x ://youtube.com/",
+            "edl://youtube.com/x",
+            "/home/me/Videos/film.mkv",
+            "",
+        ] {
+            assert!(!is_web_link(bad), "{bad}");
+            assert!(!is_web_page(bad), "{bad}");
+        }
+        assert!(resolve_link("file:///etc/passwd", &Options::default()).is_err());
+        assert!(resolve_link("--exec=x ://youtube.com/", &Options::default()).is_err());
+        assert!(resolve_link("edl://x.mkv", &Options::default()).is_err());
+        // IPTV and .strm streams still play as they are.
+        for stream in [
+            "rtsp://cam.local:554/live",
+            "rtmp://tv.example/app/ch1",
+            "udp://239.0.0.1:1234",
+        ] {
+            assert_eq!(
+                resolve_link(stream, &Options::default()).unwrap().url,
+                stream
+            );
+        }
+        // Local files still play as they are.
+        assert_eq!(
+            resolve("/home/me/Videos/film.mkv", &Options::default())
+                .unwrap()
+                .url,
+            "/home/me/Videos/film.mkv"
         );
     }
 

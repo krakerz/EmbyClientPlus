@@ -811,6 +811,15 @@ impl BaseItem {
         )
     }
 
+    /// Libraries and channels (Home's "My Media" tiles, the Trailers
+    /// channel): can't be marked watched or favourited, so they get no menu.
+    pub fn is_library(&self) -> bool {
+        matches!(
+            self.item_type.as_str(),
+            "CollectionFolder" | "UserView" | "Channel"
+        )
+    }
+
     pub fn is_playable(&self) -> bool {
         matches!(
             self.item_type.as_str(),

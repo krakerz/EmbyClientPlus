@@ -48,11 +48,46 @@ where
 /// A grid of cards over a list store of `BaseItem`s; activating a card
 /// opens it.
 pub fn grid(ui: &Ui, shape: Shape) -> (gtk::GridView, gio::ListStore) {
+    build_grid(ui, shape, None)
+}
+
+/// [`grid`] whose cards carry their item's summary, shown while `shown` is
+/// set. After changing it, call [`show_summaries`].
+pub fn grid_with_summaries(
+    ui: &Ui,
+    shape: Shape,
+    shown: Rc<Cell<bool>>,
+) -> (gtk::GridView, gio::ListStore) {
+    build_grid(ui, shape, Some(shown))
+}
+
+/// Shows or hides the summaries on the cells `grid` has built. The store
+/// isn't touched, so the controller focus and scroll position stay put.
+pub fn show_summaries(grid: &gtk::GridView, on: bool) {
+    let mut cell = grid.first_child();
+    while let Some(current) = cell {
+        cell = current.next_sibling();
+        if let Some(root) = current.first_child().and_downcast::<gtk::Box>() {
+            Card::from_root(&root).show_overview(on);
+        }
+    }
+}
+
+fn build_grid(
+    ui: &Ui,
+    shape: Shape,
+    summaries: Option<Rc<Cell<bool>>>,
+) -> (gtk::GridView, gio::ListStore) {
     let store = gio::ListStore::new::<glib::BoxedAnyObject>();
     let factory = gtk::SignalListItemFactory::new();
     let weak = ui.downgrade();
+    let with_overview = summaries.is_some();
     factory.connect_setup(move |_, list_item| {
-        let card = Card::new(shape);
+        let card = if with_overview {
+            Card::with_overview(shape)
+        } else {
+            Card::new(shape)
+        };
         let list_item = list_item
             .downcast_ref::<gtk::ListItem>()
             .expect("grid factory only creates ListItems");
@@ -80,7 +115,12 @@ pub fn grid(ui: &Ui, shape: Shape) -> (gtk::GridView, gio::ListStore) {
         ) else {
             return;
         };
-        Card::from_root(&root).bind(&ui, &object.borrow::<BaseItem>(), shape);
+        let card = Card::from_root(&root);
+        let item = object.borrow::<BaseItem>();
+        card.bind(&ui, &item, shape);
+        if let Some(shown) = &summaries {
+            card.set_overview(&item, shown.get());
+        }
         set_grid_position(&root, list_item.position());
     });
 
@@ -339,11 +379,20 @@ pub fn az_strip(grid: &gtk::GridView, store: &gio::ListStore) -> gtk::ScrolledWi
         }
     };
     refresh(&letters, store.upcast_ref());
+    // One pass per burst of pages, not one per page.
     let weak = letters.downgrade();
+    let pending = Rc::new(Cell::new(false));
     store.connect_items_changed(move |store, _, _, _| {
-        if let Some(letters) = weak.upgrade() {
-            refresh(&letters, store.upcast_ref());
+        if pending.replace(true) {
+            return;
         }
+        let (weak, store, pending) = (weak.clone(), store.downgrade(), pending.clone());
+        glib::idle_add_local_once(move || {
+            pending.set(false);
+            if let (Some(letters), Some(store)) = (weak.upgrade(), store.upgrade()) {
+                refresh(&letters, store.upcast_ref());
+            }
+        });
     });
     // Our own viewport, so `strip_buttons` knows what's inside.
     let viewport = gtk::Viewport::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
@@ -595,11 +644,13 @@ pub fn load_pages(
     max_items: usize,
     still_wanted: impl Fn() -> bool + 'static,
     on_total: impl Fn(usize) + 'static,
+    settle_on: Option<gtk::Widget>,
 ) {
     let client = ui.client();
     let user_id = ui.user_id();
     let weak_ui = ui.downgrade();
     let weak_store = store.downgrade();
+    let settle_on = settle_on.map(|widget| widget.downgrade());
     glib::spawn_future_local(async move {
         loop {
             let page = spawn_tokio({
@@ -624,6 +675,30 @@ pub fn load_pages(
                     return;
                 }
             };
+            // The first page fills the grid: that waits for the page's slide.
+            let store = if query.start == 0
+                && let Some(settled) = settle_on
+                    .as_ref()
+                    .and_then(|widget| widget.upgrade())
+                    .and_then(|widget| widget.ancestor(adw::NavigationPage::static_type()))
+                    .and_downcast::<adw::NavigationPage>()
+                    .map(|nav_page| super::settled(&nav_page))
+            {
+                drop(store);
+                settled.await;
+                let Some(store) = weak_store.upgrade() else {
+                    return;
+                };
+                if !still_wanted() {
+                    return;
+                }
+                store
+            } else {
+                store
+            };
+            let _probe = (query.start == 0)
+                .then(|| super::frame_probe::note("library.first_page"))
+                .flatten();
             if query.start == 0 {
                 on_total(page.total_record_count);
             }
