@@ -1,6 +1,10 @@
 //! Running under gamescope (SteamOS Game Mode, or a nested session).
 
 use std::sync::OnceLock;
+use std::time::Duration;
+
+use gtk::glib;
+use gtk::prelude::*;
 
 use crate::config::FrameGenBackend;
 use crate::svp_profile::{Target, effective_target};
@@ -131,13 +135,70 @@ pub fn prepare_environment() {
     unsafe { std::env::set_var("ENABLE_GAMESCOPE_WSI", "0") };
 }
 
+/// Gamescope can start the app without X keyboard focus (NOTES 2026-12-24
+/// "gamescope skips X focus on relaunch"): it's drawn and the controller
+/// works, but typed keys are lost. While that's so, takes the focus.
+pub fn keep_keyboard_focus(window: &impl IsA<gtk::Window>) {
+    if !detected() {
+        return;
+    }
+    let window = window.as_ref().downgrade();
+    glib::timeout_add_local(Duration::from_secs(1), move || {
+        let Some(window) = window.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        claim_keyboard_focus(&window);
+        glib::ControlFlow::Continue
+    });
+}
+
+/// Takes X keyboard focus for `window` if no window has it (gamescope only).
+pub fn claim_keyboard_focus(window: &gtk::Window) {
+    #[cfg(target_os = "linux")]
+    if detected() && window.is_mapped() && !window.is_active() {
+        match claim_x_focus(window) {
+            Ok(true) => tracing::info!("game mode: took the keyboard focus gamescope hadn't given"),
+            Ok(false) => {}
+            Err(e) => tracing::debug!("game mode: couldn't take the keyboard focus: {e:#}"),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = window;
+}
+
+/// True if the focus was free and `window` took it.
+#[cfg(target_os = "linux")]
+fn claim_x_focus(window: &gtk::Window) -> anyhow::Result<bool> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, InputFocus};
+
+    let Some(surface) = window.surface().and_downcast::<gdk4_x11::X11Surface>() else {
+        return Ok(false);
+    };
+    // Focus belongs to the X server, so a connection of our own will do.
+    let (conn, screen) = x11rb::connect(Some(surface.display().name().as_str()))?;
+    let focus = conn.get_input_focus()?.reply()?.focus;
+    if !focus_is_free(focus, conn.setup().roots[screen].root) {
+        return Ok(false);
+    }
+    let window = u32::try_from(surface.xid())?;
+    conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)?
+        .check()?;
+    Ok(true)
+}
+
+/// Whether X focus is on no window: None (0), PointerRoot (1) or the root.
+#[cfg(target_os = "linux")]
+fn focus_is_free(focus: u32, root: u32) -> bool {
+    focus <= 1 || focus == root
+}
+
 /// Puts the device to sleep through logind, as the power menu does. Steam's
 /// idle sleep doesn't follow a stopped video, so the sleep timer asks for it.
 /// Polkit allows this without a password for the active local session.
 #[cfg(target_os = "linux")]
 pub fn suspend() {
     use gtk::gio;
-    use gtk::glib::prelude::*;
 
     gio::bus_get(gio::BusType::System, gio::Cancellable::NONE, |bus| {
         let bus = match bus {
@@ -176,6 +237,19 @@ mod tests {
         assert!(needs_no_vsync(Some(Target::Screen)));
         assert!(needs_no_vsync(Some(Target::Movie3)));
         assert!(needs_no_vsync(None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn focus_is_only_taken_from_no_window() {
+        let root = 0x409;
+        for free in [0, 1, root] {
+            assert!(super::focus_is_free(free, root));
+        }
+        // Our own window, its GDK focus child, another app's window.
+        for taken in [0x80_0004, 0x80_0005, 0x60_0002] {
+            assert!(!super::focus_is_free(taken, root));
+        }
     }
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {

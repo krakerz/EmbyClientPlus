@@ -517,6 +517,7 @@ pub fn build(app: &adw::Application, player: Player) -> adw::ApplicationWindow {
     if window_settings.start_fullscreen(crate::gamescope::detected()) {
         window.connect_map(|window| window.fullscreen());
     }
+    crate::gamescope::keep_keyboard_focus(&window);
 
     let settings = Settings::update(|settings| {
         settings.server.ensure_device_id();

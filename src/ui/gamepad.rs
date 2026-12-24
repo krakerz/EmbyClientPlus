@@ -403,6 +403,9 @@ fn open_keyboard(text: &gtk::Text) {
     while let Some(parent) = field.parent().filter(|p| p.is::<gtk::Editable>()) {
         field = parent;
     }
+    if let Some(window) = field.root().and_downcast::<gtk::Window>() {
+        crate::gamescope::claim_keyboard_focus(&window);
+    }
     crate::osk::open(field_rect(&field));
     // Enter on Steam's keyboard submits and dismisses it there.
     let on_activate = text.connect_activate(|_| {
