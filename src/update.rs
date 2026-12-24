@@ -735,6 +735,19 @@ pub fn spawn_pending_relaunch() {
     }
 }
 
+fn relaunch_dir(kind: &InstallKind) -> PathBuf {
+    let parent = match kind {
+        InstallKind::Archive(root) => root.parent(),
+        InstallKind::AppImage(path) => path.parent(),
+        InstallKind::MacApp(_) | InstallKind::Source => None,
+    };
+    parent
+        .filter(|dir| dir.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 fn spawn_updated(kind: &InstallKind) -> Result<()> {
     let program = match kind {
         InstallKind::Archive(root) if cfg!(windows) => root.join(BUNDLE_PROGRAM),
@@ -752,6 +765,7 @@ fn spawn_updated(kind: &InstallKind) -> Result<()> {
         InstallKind::Source => bail!("nothing to relaunch"),
     };
     Command::new(&program)
+        .current_dir(relaunch_dir(kind))
         .spawn()
         .with_context(|| format!("couldn't start {}", program.display()))?;
     Ok(())
@@ -1128,6 +1142,19 @@ mod tests {
         progress.total.store(100_000_000, Ordering::Relaxed);
         assert_eq!(progress.fraction(), Some(0.35));
         assert_eq!(progress.describe(), "35 % · 35.0 / 100.0 MB");
+    }
+
+    #[test]
+    fn relaunch_dir_picks_existing_parent_or_fallback() {
+        let base = std::env::temp_dir();
+        let archive = InstallKind::Archive(base.join("does-not-exist-emby-install"));
+        assert_eq!(relaunch_dir(&archive), base);
+        let appimage = InstallKind::AppImage(base.join("missing.AppImage"));
+        assert_eq!(relaunch_dir(&appimage), base);
+        // Bare filename has an empty parent, which is not a directory.
+        let bare = InstallKind::AppImage(PathBuf::from("missing.AppImage"));
+        assert!(relaunch_dir(&bare).is_dir());
+        assert!(relaunch_dir(&InstallKind::Source).is_dir());
     }
 
     /// Streams a real download and checks the count (not run by default):

@@ -970,7 +970,7 @@ fn move_focus(window: &adw::ApplicationWindow, direction: gtk::DirectionType) {
         scope.child_focus(gtk::DirectionType::TabForward);
         return;
     };
-    let moved = scope.child_focus(direction);
+    let moved = child_focus_skip_same_row(&scope, window, &focus, direction);
     // Inside a popover, stop at its ends: no wrapping round, no stepping to
     // another row on Left/Right.
     if in_popover
@@ -999,6 +999,38 @@ fn move_focus(window: &adw::ApplicationWindow, direction: gtk::DirectionType) {
 
 /// Whether focus moving from `from` to `to` went against `direction`, or
 /// (Left/Right) onto another row.
+/// Moves focus in `direction` inside `scope`. For `Up`/`Down`, keeps stepping
+/// if GTK4 detoured sideways onto another control inside the same `ListBoxRow`
+/// (which `GtkListBox` does when leaving its first or last row).
+pub(super) fn child_focus_skip_same_row(
+    scope: &gtk::Widget,
+    window: &impl IsA<gtk::Window>,
+    focus: &gtk::Widget,
+    direction: gtk::DirectionType,
+) -> bool {
+    let moved = scope.child_focus(direction);
+    if !matches!(direction, gtk::DirectionType::Up | gtk::DirectionType::Down) {
+        return moved;
+    }
+    let Some(start_row) = focus.ancestor(gtk::ListBoxRow::static_type()) else {
+        return moved;
+    };
+    for _ in 0..4 {
+        let Some(now) = gtk::prelude::GtkWindowExt::focus(window) else {
+            break;
+        };
+        if now == *focus
+            || now.ancestor(gtk::ListBoxRow::static_type()).as_ref() != Some(&start_row)
+        {
+            break;
+        }
+        if !scope.child_focus(direction) {
+            break;
+        }
+    }
+    moved
+}
+
 /// The player's open menu holding `widget`, if any (`player_menu`).
 fn player_menu_of(widget: &gtk::Widget) -> Option<gtk::Widget> {
     let mut current = Some(widget.clone());

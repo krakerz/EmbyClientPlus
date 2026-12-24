@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [1.42.2] — 2026-12-24
+
+### Fixed
+- Controller and keyboard focus no longer get stuck or detour sideways on logged-in tracking service rows in Preferences, and focus rings now highlight the focused switch, button, or entry row cleanly without double outlines
+- Restarting after an in-place update now starts from an existing folder instead of the replaced install directory
+
 ## [1.42.1] — 2026-12-24
 
 ### Fixed
