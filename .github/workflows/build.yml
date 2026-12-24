@@ -88,7 +88,8 @@ jobs:
   # PRs only restore main's caches. When main reused a PR build it compiled
   # nothing, so refresh the caches here, after the release (a failed release
   # warms nothing), and only the ones whose key is missing (Cargo.lock /
-  # toolchain / libmpv inputs changed).
+  # toolchain / libmpv inputs changed). Linux and Windows only: see the macos
+  # job in ci-build.yml.
   warm-cache:
     needs: [find-build, release]
     # !cancelled(): `build` is skipped on this path, which would skip this job too
