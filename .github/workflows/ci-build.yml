@@ -47,6 +47,10 @@ jobs:
 
       - uses: actions/checkout@v7
 
+      # see the linux job
+      - name: Put the full toolchain version in the cache key
+        run: echo "RUST_CACHE_TOOLCHAIN=$(rustc -vV | tr '\n' ' ')" >> "$GITHUB_ENV"
+
       - id: rust
         uses: Swatinem/rust-cache@v2
         with:
@@ -91,6 +95,11 @@ jobs:
         shell: pwsh
         run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo-home" >> $env:GITHUB_ENV'
 
+      # see the linux job
+      - name: Put the full toolchain version in the cache key
+        shell: msys2 {0}
+        run: echo "RUST_CACHE_TOOLCHAIN=$(rustc -vV | tr '\n' ' ')" >> "$GITHUB_ENV"
+
       # same rust-cache inputs as the windows job below
       - id: cache
         uses: Swatinem/rust-cache@v2
@@ -121,6 +130,13 @@ jobs:
             xorg-server-xvfb xorg-xauth strace nss-mdns
 
       - uses: actions/checkout@v7
+
+      # Cargo rebuilds everything when any line of `rustc -vV` changes, but
+      # rust-cache keys on version and commit only, and distros update LLVM under
+      # the same Rust: the outdated cache then stays an exact hit and is never
+      # replaced. RUST* variables are part of rust-cache's key.
+      - name: Put the full toolchain version in the cache key
+        run: echo "RUST_CACHE_TOOLCHAIN=$(rustc -vV | tr '\n' ' ')" >> "$GITHUB_ENV"
 
       # Keyed on dependencies, not the app's own version, so a release
       # doesn't re-upload the cache; only dependency builds are kept.
@@ -258,6 +274,10 @@ jobs:
         shell: pwsh
         run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo-home" >> $env:GITHUB_ENV'
 
+      # see the linux job
+      - name: Put the full toolchain version in the cache key
+        run: echo "RUST_CACHE_TOOLCHAIN=$(rustc -vV | tr '\n' ' ')" >> "$GITHUB_ENV"
+
       # rustc/cargo queries go through MSYS2, whose Rust is the one building.
       # The explicit shared-key (= this job's id) is what the key was while it
       # was implicit, and lets probe-windows compute the same key.
@@ -318,6 +338,10 @@ jobs:
           brew install rust pkgconf gtk4 libadwaita adwaita-icon-theme hicolor-icon-theme mpv librsvg bash
 
       - uses: actions/checkout@v7
+
+      # see the linux job
+      - name: Put the full toolchain version in the cache key
+        run: echo "RUST_CACHE_TOOLCHAIN=$(rustc -vV | tr '\n' ' ')" >> "$GITHUB_ENV"
 
       # The explicit shared-key (= this job's id) is what the key was while it
       # was implicit.
