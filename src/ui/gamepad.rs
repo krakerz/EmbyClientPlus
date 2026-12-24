@@ -180,11 +180,8 @@ pub fn handle(window: &adw::ApplicationWindow, ui: Option<&Ui>, pad: Pad, repeat
                     glib::timeout_add_local_once(
                         std::time::Duration::from_millis(300),
                         move || {
-                            if let Some(window) = window.upgrade()
-                                && let Some(text) = gtk::prelude::GtkWindowExt::focus(&window)
-                                    .and_downcast::<gtk::Text>()
-                            {
-                                open_keyboard(&text);
+                            if let Some(window) = window.upgrade() {
+                                open_keyboard_for_focus(&window);
                             }
                         },
                     );
@@ -372,6 +369,30 @@ struct Keyboard {
 
 thread_local! {
     static KEYBOARD: RefCell<Option<Keyboard>> = const { RefCell::new(None) };
+}
+
+/// Inner `gtk::Text` for a text field, whether focus landed on it directly
+/// or on a wrapper such as `gtk::Entry`, `adw::EntryRow` or `adw::PasswordEntryRow`.
+fn editable_text(widget: &gtk::Widget) -> Option<gtk::Text> {
+    if let Some(text) = widget.downcast_ref::<gtk::Text>() {
+        return Some(text.clone());
+    }
+    widget
+        .downcast_ref::<gtk::Editable>()
+        .and_then(|e| e.delegate())
+        .and_downcast::<gtk::Text>()
+}
+
+/// Opens Steam's keyboard for the currently focused text field (Game Mode only).
+pub(super) fn open_keyboard_for_focus(window: &adw::ApplicationWindow) {
+    if !crate::osk::available() {
+        return;
+    }
+    if let Some(focus) = gtk::prelude::GtkWindowExt::focus(window)
+        && let Some(text) = editable_text(&focus)
+    {
+        open_keyboard(&text);
+    }
 }
 
 /// Opens Steam's keyboard for the field holding `text`.
@@ -1320,9 +1341,9 @@ fn activate_focus(window: &adw::ApplicationWindow) {
     // A, on a text field, brings up Steam's keyboard (Game Mode); Enter
     // there submits.
     if crate::osk::available()
-        && let Some(text) = focus.downcast_ref::<gtk::Text>()
+        && let Some(text) = editable_text(&focus)
     {
-        open_keyboard(text);
+        open_keyboard(&text);
         return;
     }
     // A, on a combo row, steps to its next option (wrapping), rather than
