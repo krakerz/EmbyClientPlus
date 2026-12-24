@@ -109,6 +109,31 @@ jobs:
           lookup-only: true
           save-if: false
 
+  probe-macos:
+    if: inputs.skip-if-cached && (inputs.platform == 'all' || inputs.platform == 'macos')
+    runs-on: macos-15
+    outputs:
+      cache-hit: ${{ steps.cache.outputs.cache-hit }}
+    steps:
+      - name: Install the toolchain
+        run: |
+          brew update
+          brew install rust
+
+      - uses: actions/checkout@v7
+
+      # see the linux job
+      - name: Put the full toolchain version in the cache key
+        run: echo "RUST_CACHE_TOOLCHAIN=$(rustc -vV | tr '\n' ' ')" >> "$GITHUB_ENV"
+
+      # same rust-cache inputs as the macos job below
+      - id: cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos
+          lookup-only: true
+          save-if: false
+
   linux:
     needs: probe-linux
     # runs when the probe is skipped (normal builds) or missed
@@ -320,11 +345,10 @@ jobs:
           if-no-files-found: error
 
   macos:
-    # Not part of the cache refresh (skip-if-cached): GitHub is often short of
-    # macOS machines and cancels a job after ~15 min without one, which would
-    # turn main's run red after a good release. To refresh this cache, run Build
-    # by hand on main with platform macos.
-    if: ${{ !inputs.skip-if-cached && (inputs.platform == 'all' || inputs.platform == 'macos') }}
+    needs: probe-macos
+    # Runs when the probe is skipped (normal builds) or missed; skips if the
+    # probe failed/was cancelled so retry-runner-capacity.yml re-runs just it.
+    if: ${{ success() && (inputs.platform == 'all' || inputs.platform == 'macos') && needs.probe-macos.outputs.cache-hit != 'true' }}
     # macos-14 is retired: jobs on it are cancelled before they start
     # ("The configuration 'macos-14-arm64-us-default' is not supported").
     runs-on: macos-15
@@ -344,7 +368,7 @@ jobs:
         run: echo "RUST_CACHE_TOOLCHAIN=$(rustc -vV | tr '\n' ' ')" >> "$GITHUB_ENV"
 
       # The explicit shared-key (= this job's id) is what the key was while it
-      # was implicit.
+      # was implicit, and lets probe-macos compute the same key.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: macos
