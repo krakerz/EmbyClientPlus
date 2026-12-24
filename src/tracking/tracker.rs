@@ -10,7 +10,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use super::resolve::{self, EpisodeResolution, Match, Resolution, Route, ShowIds,
 use super::{
     Direction, EntryInfo, EntryKey, HistoryEntry, KITSU_ANILIST_TAG, LoggedOut, Outcome,
     ScrobbleAction, ServiceId, ShowEpisode, TrackingService, TraktItem, Update, anilist,
-    is_network, kitsu, mal, mapping, tokens, trakt,
+    http_status, is_network, is_transient, kitsu, mal, mapping, tokens, trakt,
 };
 use crate::config::Settings;
 use crate::db::{Db, LibraryScope, PlayedRow, QueuedUpdate, TraktState};
@@ -38,8 +38,15 @@ pub const PLAYED_PERCENT: f32 = 90.0;
 const MAX_ATTEMPTS: i64 = 5;
 /// The retry loop ticks at least this often (also the cap on the Trakt interval).
 const TICK_MAX_MINUTES: u32 = 15;
-/// How long quitting waits for the final Trakt send.
-const QUIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(4);
+/// The quit sync's time for a window closed by the user: it is hidden first.
+const QUIT_BUDGET: Duration = Duration::from_secs(10);
+/// Kept back from the termination deadline for the rest of the shutdown.
+const QUIT_MARGIN: Duration = Duration::from_secs(1);
+/// Less time than this for the quit sync: don't start it.
+const MIN_QUIT_BUDGET: Duration = Duration::from_millis(500);
+/// "Only when quitting" holds a Trakt row of this session at most this many
+/// seconds; then the next retry tick sends it.
+const QUIT_ONLY_MAX_HOLD: i64 = 60 * 60;
 /// AniList's token lasts a year and can't be renewed.
 const ANILIST_WARN_DAYS: i64 = 14;
 /// Trakt allows one write per second.
@@ -85,6 +92,12 @@ pub struct Tracker {
     warned: Mutex<HashSet<ServiceId>>,
     flushing: tokio::sync::Mutex<()>,
     retry_started: AtomicBool,
+    /// The app is closing: regular flushes and library passes stop at their
+    /// next step.
+    quitting: AtomicBool,
+    /// Unix time the session began: older queue rows are leftovers, due on
+    /// any flush.
+    started_at: AtomicI64,
 }
 
 pub fn get() -> &'static Tracker {
@@ -151,6 +164,38 @@ fn announce_synced() {
     });
 }
 
+type ServicesListener = Box<dyn Fn() -> bool>;
+
+thread_local! {
+    static SERVICES_CHANGED: RefCell<Vec<ServicesListener>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `listener` on the GTK thread after every [`services_changed`] until
+/// it returns false (what it updates is gone).
+pub fn on_services_changed(listener: impl Fn() -> bool + 'static) {
+    SERVICES_CHANGED.with_borrow_mut(|all| all.push(Box::new(listener)));
+}
+
+/// A service was logged in or out, or switched on or off: drops the cache
+/// and tells the [`on_services_changed`] listeners.
+pub fn services_changed() {
+    get().clear_cache();
+    gtk::glib::MainContext::default().invoke(run_services_listeners);
+}
+
+fn run_services_listeners() {
+    // Taken out while they run, so one can register another.
+    let kept: Vec<ServicesListener> = SERVICES_CHANGED
+        .take()
+        .into_iter()
+        .filter(|listener| listener())
+        .collect();
+    SERVICES_CHANGED.with_borrow_mut(|all| {
+        let added = std::mem::replace(all, kept);
+        all.extend(added);
+    });
+}
+
 /// Stores a read's entries unless the cache was dropped since `epoch` was
 /// taken. Returns whether they were stored.
 fn store_if_current(
@@ -177,7 +222,51 @@ fn store_if_current(
 enum Failure {
     LoggedOut,
     Network,
+    /// A server error, 408 or a lasting 429: skip the service for the rest
+    /// of this flush, keep its rows, count no attempt.
+    Unavailable,
     Other,
+}
+
+/// What the rest of a flush leaves alone.
+#[derive(Default)]
+struct Skips {
+    /// (item, service) pairs that failed in this flush.
+    items: HashSet<(String, ServiceId)>,
+    /// Services that answered with server errors in this flush.
+    down: HashSet<ServiceId>,
+}
+
+impl Skips {
+    fn skips(&self, item_id: &str, id: ServiceId) -> bool {
+        self.down.contains(&id) || self.items.contains(&(item_id.to_string(), id))
+    }
+}
+
+/// Why a flush runs; decides what it sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushKind {
+    /// Interval tick, new row, bulk mark: Trakt only when due.
+    Regular,
+    /// The session became ready: every leftover row, Trakt included, then a
+    /// library pass.
+    Startup,
+    /// Closing: queued rows only, no backfill, no library pass, Trakt dedup
+    /// from the stored list.
+    Quit,
+}
+
+/// What an unreadable queued item means for its row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemFailure {
+    /// No connection: end the flush and keep the rows.
+    Offline,
+    /// Emby answered 401/403: end the flush and keep the rows.
+    SessionLost,
+    /// Emby answered 404: drop the row.
+    Gone,
+    /// Anything else: keep the row and count an attempt.
+    Failed,
 }
 
 /// A queue row waiting for its Trakt history entry to go out in a batch.
@@ -234,6 +323,8 @@ impl Tracker {
             warned: Mutex::new(HashSet::new()),
             flushing: tokio::sync::Mutex::new(()),
             retry_started: AtomicBool::new(false),
+            quitting: AtomicBool::new(false),
+            started_at: AtomicI64::new(0),
         }
     }
 
@@ -258,8 +349,19 @@ impl Tracker {
         self.session.lock().ok()?.clone()
     }
 
+    /// The app is closing: regular flushes and library passes stop at their
+    /// next step.
+    pub fn begin_quit(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::SeqCst)
+    }
+
     /// From `Ui::new`: remembers the session, refreshes tokens, warns about
-    /// AniList's expiry, flushes the queue, starts the retry loop (once).
+    /// AniList's expiry, flushes every leftover row, checks Trakt's watched
+    /// list, starts the retry loop (once).
     pub fn set_session(&'static self, session: SessionRef) {
         if let Ok(mut slot) = self.session.lock() {
             *slot = Some(session);
@@ -267,15 +369,9 @@ impl Tracker {
         if let Ok(mut warned) = self.warned.lock() {
             warned.clear();
         }
-        crate::runtime::spawn_detached(async move {
-            for id in self.active() {
-                if let Err(e) = self.service(id).refresh().await {
-                    self.report(id, &e);
-                }
-            }
-            self.warn_anilist_expiry();
-            self.flush().await;
-        });
+        self.quitting.store(false, Ordering::SeqCst);
+        self.started_at.store(tokens::now(), Ordering::SeqCst);
+        crate::runtime::spawn_detached(async move { self.startup_sync().await });
         if !self.retry_started.swap(true, Ordering::SeqCst) {
             crate::runtime::spawn_detached(async move {
                 loop {
@@ -288,6 +384,66 @@ impl Tracker {
                 }
             });
         }
+    }
+
+    /// Startup, off the GTK thread: tokens, every leftover queue row (Trakt's
+    /// whatever the interval) and a library pass, then Trakt's watched list.
+    async fn startup_sync(&'static self) {
+        let started = Instant::now();
+        // One service at a time: renewed tokens are saved to one shared store.
+        for id in self.active() {
+            if let Err(e) = self.service(id).refresh().await {
+                self.report(id, &e);
+            }
+        }
+        self.warn_anilist_expiry();
+        let Some(session) = self.session() else {
+            return;
+        };
+        let active = self.active();
+        let before = per_service(&queued_pairs(&session).await, &active);
+        self.flush_with(FlushKind::Startup).await;
+        let after = per_service(&queued_pairs(&session).await, &active);
+        self.refresh_online(&active).await;
+        tracing::info!(
+            "tracking: startup sync done in {:.1} s: {}",
+            started.elapsed().as_secs_f32(),
+            sync_summary(&before, &after)
+        );
+    }
+
+    /// Startup: checks Trakt's watched list online, then lets open pages
+    /// re-read their chips. MAL, AniList and Kitsu need nothing here: their
+    /// entries are read per page and kept for the session only.
+    async fn refresh_online(&self, active: &[ServiceId]) {
+        if active.contains(&ServiceId::Trakt) {
+            match self.trakt.refresh_watched().await {
+                Ok(()) => {
+                    tracing::info!("Trakt: watched list checked");
+                    // Before the announce: open pages re-read their chips with it.
+                    let every = Settings::load()
+                        .unwrap_or_default()
+                        .tracking
+                        .trakt_numbering_refresh;
+                    match self.trakt.refresh_airing_numbering(every).await {
+                        Ok(_) => {}
+                        Err(e) if is_network(&e) => {
+                            tracing::info!("Trakt: episode numbering not refreshed, offline");
+                        }
+                        Err(e) => {
+                            tracing::warn!("Trakt: episode numbering not refreshed: {e:#}");
+                        }
+                    }
+                }
+                Err(e) if is_network(&e) => {
+                    tracing::info!("Trakt: watched list not checked, offline");
+                }
+                Err(e) => {
+                    self.report(ServiceId::Trakt, &e);
+                }
+            }
+        }
+        announce_synced();
     }
 
     fn warn_anilist_expiry(&self) {
@@ -568,9 +724,11 @@ impl Tracker {
         sync_due(minutes, since)
     }
 
-    /// Quit: one last flush that sends the queued rows of every service,
-    /// bounded in time. Logs each decision. Nothing queued: no call, no wait.
-    pub fn flush_on_quit(&'static self) {
+    /// Quit: sends the queued rows of every service within `budget`, Trakt's
+    /// whatever the interval; no backfill, no library pass. Logs what went
+    /// out and what is left. Nothing queued: no call, no wait.
+    pub fn flush_on_quit(&'static self, budget: Duration) {
+        self.begin_quit();
         let Some(session) = self.session() else {
             tracing::info!("tracking: quit sync skipped, no Emby session");
             return;
@@ -584,60 +742,69 @@ impl Tracker {
             tracing::info!("tracking: quit sync skipped, no service is logged in and enabled");
             return;
         }
-        let queued = crate::runtime::block_on_timeout(
-            {
-                let active = active.clone();
-                async move {
-                    queued_pairs(&session)
-                        .await
-                        .iter()
-                        .filter(|(_, id)| active.contains(id))
-                        .count()
-                }
-            },
-            Duration::from_secs(2),
+        let Some(before) = self.queued_by_service(&session, &active) else {
+            tracing::info!("tracking: quit sync skipped, the queue could not be read in 2 s");
+            return;
+        };
+        if before.iter().all(|&(_, n)| n == 0) {
+            tracing::info!(
+                "tracking: quit sync, nothing queued (active: {})",
+                keys(&active)
+            );
+            return;
+        }
+        if budget < MIN_QUIT_BUDGET {
+            tracing::warn!(
+                "tracking: quit sync skipped, no time left; {} go out at the next start",
+                counts_text(&before)
+            );
+            return;
+        }
+        tracing::info!(
+            "tracking: quit sync, {} queued, {:.0} s at most",
+            counts_text(&before),
+            budget.as_secs_f32()
         );
-        match queued {
-            None => {
-                tracing::info!("tracking: quit sync skipped, the queue could not be read in 2 s");
-                return;
-            }
-            Some(0) if active.contains(&ServiceId::Trakt) && self.library_first_sync_done() => {
-                tracing::info!("tracking: quit sync, nothing queued, checking the library");
-            }
-            Some(0) => {
-                tracing::info!(
-                    "tracking: quit sync, nothing queued (active: {})",
-                    keys(&active)
-                );
-                return;
-            }
-            Some(n) => {
-                tracing::info!(
-                    "tracking: quit sync, {n} queued update(s) for {}",
-                    keys(&active)
-                );
-            }
-        }
         let started = Instant::now();
-        let sent = crate::runtime::block_on_timeout(self.flush_with(true), QUIT_FLUSH_TIMEOUT);
-        match sent {
-            Some(()) => tracing::info!(
-                "tracking: quit sync finished in {:.1} s",
-                started.elapsed().as_secs_f32()
+        let finished =
+            crate::runtime::block_on_timeout(self.flush_with(FlushKind::Quit), budget).is_some();
+        let after = self
+            .queued_by_service(&session, &active)
+            .unwrap_or_else(|| before.clone());
+        let text = sync_summary(&before, &after);
+        let took = started.elapsed().as_secs_f32();
+        let left = after.iter().any(|&(_, n)| n > 0);
+        match (finished, left) {
+            (true, false) => tracing::info!("tracking: quit sync finished in {took:.1} s: {text}"),
+            (true, true) => tracing::info!(
+                "tracking: quit sync finished in {took:.1} s: {text}; the rest goes out at the next start"
             ),
-            None => tracing::warn!(
-                "tracking: quit sync timed out after 4 s; what is left goes out on the next start"
+            (false, _) => tracing::warn!(
+                "tracking: quit sync stopped after {took:.1} s: {text}; the rest goes out at the next start"
             ),
         }
+    }
+
+    /// Queued updates per active service, read within 2 s (GTK thread).
+    fn queued_by_service(
+        &self,
+        session: &SessionRef,
+        active: &[ServiceId],
+    ) -> Option<Vec<(ServiceId, usize)>> {
+        let session = session.clone();
+        let pairs = crate::runtime::block_on_timeout(
+            async move { queued_pairs(&session).await },
+            Duration::from_secs(2),
+        )?;
+        Some(per_service(&pairs, active))
     }
 
     /// Sends the current server's queued rows in order; Trakt's only when due.
     async fn flush(&'static self) {
-        self.flush_with(false).await;
+        self.flush_with(FlushKind::Regular).await;
     }
 
-    async fn flush_with(&'static self, force_trakt: bool) {
+    async fn flush_with(&'static self, kind: FlushKind) {
         let _guard = self.flushing.lock().await;
         let Some(session) = self.session() else {
             return;
@@ -661,8 +828,15 @@ impl Tracker {
             }
         };
         let active = self.active();
-        let trakt_due = force_trakt || self.trakt_due();
-        let mut blocked: HashSet<(String, ServiceId)> = HashSet::new();
+        let interval_due = self.trakt_due();
+        let minutes = Settings::load()
+            .unwrap_or_default()
+            .tracking
+            .trakt_sync_minutes;
+        let session_started = self.started_at.load(Ordering::SeqCst);
+        let now = tokens::now();
+        let quit = kind == FlushKind::Quit;
+        let mut skips = Skips::default();
         let mut shows: HashMap<String, ShowIds> = HashMap::new();
         let mut deferred: Vec<TraktRow> = Vec::new();
         let mut stopped = false;
@@ -670,6 +844,19 @@ impl Tracker {
         let sent = !rows.is_empty();
         let mut touched = false;
         for row in rows {
+            // Closing: a regular flush leaves the rest to the quit sync.
+            if !quit && self.is_quitting() {
+                stopped = true;
+                break;
+            }
+            let trakt_due = trakt_part_due(
+                kind,
+                interval_due,
+                minutes,
+                row.created_at,
+                session_started,
+                now,
+            );
             // Only Trakt left and not due: leave the row queued, no Emby call.
             let left = row_services(&row, &active);
             if !trakt_due && !left.is_empty() && left.iter().all(|&id| id == ServiceId::Trakt) {
@@ -678,24 +865,44 @@ impl Tracker {
             }
             let item = match session.client.item(&session.user_id, &row.item_id).await {
                 Ok(item) => item,
-                Err(e) if is_network(&e) => {
-                    stopped = true;
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!("tracking: item {} unavailable, dropped: {e:#}", row.item_id);
-                    drop_row(row.id);
-                    continue;
-                }
+                Err(e) => match item_failure(is_network(&e), http_status(&e)) {
+                    ItemFailure::Offline => {
+                        stopped = true;
+                        break;
+                    }
+                    ItemFailure::SessionLost => {
+                        tracing::warn!(
+                            "tracking: Emby refused the session, the queue waits: {e:#}"
+                        );
+                        stopped = true;
+                        break;
+                    }
+                    ItemFailure::Gone => {
+                        tracing::warn!("tracking: item {} is gone, dropped: {e:#}", row.item_id);
+                        drop_row(row.id);
+                        continue;
+                    }
+                    ItemFailure::Failed => {
+                        tracing::warn!("tracking: item {} unreadable, kept: {e:#}", row.item_id);
+                        let state = RowState {
+                            remaining: left,
+                            stop: false,
+                            failed: true,
+                            trakt_due,
+                        };
+                        finish_row(&row, &row.item_id, &state);
+                        continue;
+                    }
+                },
             };
             let mut state = RowState {
-                remaining: row_services(&row, &active),
+                remaining: left,
                 stop: false,
                 failed: false,
                 trakt_due,
             };
             let entry = self
-                .process_row(&session, &row, &item, &mut state, &mut blocked, &mut shows)
+                .process_row(&session, &row, &item, &mut state, &mut skips, &mut shows)
                 .await;
             let stop = state.stop;
             match entry {
@@ -718,27 +925,35 @@ impl Tracker {
         if held > 0 {
             tracing::info!("Trakt: {held} update(s) wait for the next send (interval or quit)");
         }
-        let extra = if stopped {
+        // The quit has seconds: no backfill (a later flush or library pass adds those plays).
+        let extra = if stopped || quit || self.is_quitting() {
             Vec::new()
         } else {
             self.backfill_for(&session, &deferred, &mut shows).await
         };
-        let sending = !deferred.is_empty();
-        self.send_trakt(deferred, extra, stopped).await;
+        let sending = !deferred.is_empty() && !stopped;
+        let check = if quit {
+            trakt::ListCheck::Stored
+        } else {
+            trakt::ListCheck::Fresh
+        };
+        self.send_trakt(deferred, extra, stopped, check).await;
         if sending && let Ok(mut last) = self.last_trakt_send.lock() {
             *last = Some(Instant::now());
         }
-        if !stopped && active.contains(&ServiceId::Trakt) && self.library_due(force_trakt) {
+        // Library passes run at startup and on the interval, never while closing.
+        if !stopped
+            && !quit
+            && !self.is_quitting()
+            && active.contains(&ServiceId::Trakt)
+            && self.library_due(kind == FlushKind::Startup)
+        {
             if let Ok(mut last) = self.last_library_pass.lock() {
                 *last = Some(Instant::now());
             }
-            // Only the quit passes `force_trakt`: it has seconds, no full read.
-            let scan = if force_trakt {
-                Scan::Quick
-            } else {
-                Scan::Incremental
-            };
-            let report = self.library_pass(&session, scan, Caps::Automatic).await;
+            let report = self
+                .library_pass(&session, Scan::Incremental, Caps::Automatic)
+                .await;
             if report.sent > 0 || report.removed > 0 {
                 self.invalidate_lists();
                 touched = true;
@@ -756,7 +971,7 @@ impl Tracker {
 
     /// Whether the library mirror's automatic pass runs in this flush: the
     /// one-time first sync is done, and the Trakt interval has passed since
-    /// the last pass (a quit forces it).
+    /// the last pass (the startup sync forces it).
     fn library_due(&self, force: bool) -> bool {
         if !self.library_first_sync_done() {
             return false;
@@ -808,6 +1023,7 @@ impl Tracker {
         mut deferred: Vec<TraktRow>,
         mut extra: Vec<HistoryEntry>,
         mut ended: bool,
+        check: trakt::ListCheck,
     ) {
         let mut last: Option<Instant> = None;
         let mut at = 0;
@@ -828,8 +1044,7 @@ impl Tracker {
                     entries.append(&mut extra);
                 }
                 let count = entries.len();
-                let update = Update::HistoryBatch { direction, entries };
-                let result = self.service(ServiceId::Trakt).update(&update).await;
+                let result = self.trakt.send_history(direction, &entries, check).await;
                 last = Some(Instant::now());
                 match result {
                     Ok(outcome) => {
@@ -869,7 +1084,7 @@ impl Tracker {
                                     r.state.remaining.retain(|&id| id != ServiceId::Trakt);
                                 }
                             }
-                            Failure::Network => {}
+                            Failure::Network | Failure::Unavailable => {}
                             Failure::Other => {
                                 for r in &mut deferred[at..end] {
                                     r.state.failed = true;
@@ -879,10 +1094,11 @@ impl Tracker {
                     }
                 }
             }
+            // Settled right away: a quit cut short later keeps this batch's result.
+            for r in &deferred[at..end] {
+                finish_row(&r.row, &r.name, &r.state);
+            }
             at = end;
-        }
-        for r in &deferred {
-            finish_row(&r.row, &r.name, &r.state);
         }
     }
 
@@ -917,13 +1133,16 @@ impl Tracker {
     ) -> Vec<HistoryEntry> {
         let read = async {
             let show = series_ids(session, series_id, shows).await?;
-            let Some(state) = self.trakt.show_state(&show, true).await? else {
-                return Ok(Vec::new());
-            };
             let episodes = session
                 .client
                 .series_episodes_played(series_id, &session.user_id)
                 .await?;
+            let wanted: Vec<ShowIds> = backfill_candidates(upto, &episodes)
+                .map(|e| ShowIds::from_provider_ids(&e.provider_ids))
+                .collect();
+            let Some(state) = self.trakt.show_state(&show, true, &wanted).await? else {
+                return Ok(Vec::new());
+            };
             Ok::<_, anyhow::Error>(backfill_entries(upto, &episodes, &show, &state))
         };
         match read.await {
@@ -941,7 +1160,7 @@ impl Tracker {
         row: &QueuedUpdate,
         item: &BaseItem,
         state: &mut RowState,
-        blocked: &mut HashSet<(String, ServiceId)>,
+        skips: &mut Skips,
         shows: &mut HashMap<String, ShowIds>,
     ) -> Option<HistoryEntry> {
         let direction = if row.watched {
@@ -953,7 +1172,7 @@ impl Tracker {
             .remaining
             .iter()
             .copied()
-            .filter(|&id| id.uses_mapping() && !blocked.contains(&(row.item_id.clone(), id)))
+            .filter(|&id| id.uses_mapping() && !skips.skips(&row.item_id, id))
             .collect();
         if !mapping_ids.is_empty() {
             match self.resolution_for(session, item).await {
@@ -969,7 +1188,7 @@ impl Tracker {
                                 break;
                             }
                             let result = self.service(id).update(&update).await;
-                            self.settle(id, &row.item_id, result, state, blocked);
+                            self.settle(id, &row.item_id, result, state, skips);
                         }
                     }
                     Resolution::Skipped { silent, .. } => {
@@ -1033,7 +1252,7 @@ impl Tracker {
         item_id: &str,
         result: Result<Outcome>,
         state: &mut RowState,
-        blocked: &mut HashSet<(String, ServiceId)>,
+        skips: &mut Skips,
     ) {
         match result {
             Ok(Outcome::Done | Outcome::Unchanged) => state.remaining.retain(|&s| s != id),
@@ -1044,8 +1263,11 @@ impl Tracker {
             Err(e) => match self.report(id, &e) {
                 Failure::LoggedOut => state.remaining.retain(|&s| s != id),
                 Failure::Network => state.stop = true,
+                Failure::Unavailable => {
+                    skips.down.insert(id);
+                }
                 Failure::Other => {
-                    blocked.insert((item_id.to_string(), id));
+                    skips.items.insert((item_id.to_string(), id));
                     state.failed = true;
                 }
             },
@@ -1064,6 +1286,13 @@ impl Tracker {
         if is_network(error) {
             tracing::debug!("{}: {error:#}", id.label());
             return Failure::Network;
+        }
+        if is_transient(error) {
+            tracing::info!(
+                "{} unavailable, updates kept for later: {error:#}",
+                id.label()
+            );
+            return Failure::Unavailable;
         }
         tracing::warn!("{} sync failed: {error:#}", id.label());
         let first = self.warned.lock().is_ok_and(|mut w| w.insert(id));
@@ -1249,7 +1478,12 @@ impl Tracker {
             reads.insert(id, read);
         }
         let trakt = if active.contains(&ServiceId::Trakt) {
-            Some(self.trakt_read(&session, series_id).await)
+            // The same ids the chips look up below.
+            let wanted: Vec<ShowIds> = episodes
+                .iter()
+                .map(|e| ShowIds::from_provider_ids(&e.provider_ids))
+                .collect();
+            Some(self.trakt_read(&session, series_id, &wanted).await)
         } else {
             None
         };
@@ -1433,7 +1667,13 @@ impl Tracker {
     }
 
     /// Trakt's watched list for the series (its ids are read once).
-    async fn trakt_read(&self, session: &SessionRef, series_id: &str) -> TraktOutcome {
+    /// `episodes`: the ids the caller will look up (see `Trakt::show_state`).
+    async fn trakt_read(
+        &self,
+        session: &SessionRef,
+        series_id: &str,
+        episodes: &[ShowIds],
+    ) -> TraktOutcome {
         let cached = self
             .show_ids
             .lock()
@@ -1455,7 +1695,7 @@ impl Tracker {
         if ids.tvdb.is_none() && ids.tmdb.is_none() && ids.imdb.is_none() {
             return TraktOutcome::NoIds;
         }
-        match self.trakt.show_state(&ids, false).await {
+        match self.trakt.show_state(&ids, false, episodes).await {
             Ok(Some(state)) => TraktOutcome::Show(state),
             Ok(None) => TraktOutcome::Unknown,
             Err(e) => TraktOutcome::Failed(self.read_failure(ServiceId::Trakt, &e)),
@@ -1573,6 +1813,14 @@ fn position(item: &BaseItem) -> Option<(u32, u32)> {
     Some((season, u32::try_from(item.index_number?).ok()?))
 }
 
+/// The episodes a backfill considers: before `upto` and played in Emby.
+fn backfill_candidates(upto: (u32, u32), episodes: &[BaseItem]) -> impl Iterator<Item = &BaseItem> {
+    episodes
+        .iter()
+        .filter(move |e| position(e).is_some_and(|at| at < upto))
+        .filter(|e| e.user_data.as_ref().is_some_and(|data| data.played))
+}
+
 /// The episodes before `upto` that Emby marks played and Trakt doesn't list:
 /// only ones Trakt's numbering can translate (by their ids), so a backfill
 /// never adds a duplicate. Played at Emby's `LastPlayedDate`, else at the
@@ -1583,10 +1831,7 @@ fn backfill_entries(
     show: &ShowIds,
     state: &trakt::ShowState,
 ) -> Vec<HistoryEntry> {
-    episodes
-        .iter()
-        .filter(|e| position(e).is_some_and(|at| at < upto))
-        .filter(|e| e.user_data.as_ref().is_some_and(|data| data.played))
+    backfill_candidates(upto, episodes)
         .filter_map(|e| {
             let item = TraktItem::from_item(e)?;
             let ids = ShowIds::from_provider_ids(&e.provider_ids);
@@ -1648,6 +1893,95 @@ fn sync_due(minutes: u32, since_last: Option<Duration>) -> bool {
         return false;
     }
     since_last.is_none_or(|d| d >= Duration::from_secs(u64::from(minutes) * 60))
+}
+
+/// Whether a row's Trakt part goes out in this flush. Startup and quit send
+/// every row. A regular flush sends when the interval is due, and always for
+/// a row left from an earlier run, so "Only when quitting" never holds a row
+/// past the next start; with that setting a row is also due once it has
+/// waited `QUIT_ONLY_MAX_HOLD`.
+fn trakt_part_due(
+    kind: FlushKind,
+    interval_due: bool,
+    minutes: u32,
+    created_at: i64,
+    session_started: i64,
+    now: i64,
+) -> bool {
+    match kind {
+        FlushKind::Startup | FlushKind::Quit => true,
+        FlushKind::Regular => {
+            interval_due
+                || created_at < session_started
+                || (minutes == 0 && now.saturating_sub(created_at) >= QUIT_ONLY_MAX_HOLD)
+        }
+    }
+}
+
+/// What a failed Emby read of a queued item means for its row.
+fn item_failure(network: bool, status: Option<u16>) -> ItemFailure {
+    if network {
+        return ItemFailure::Offline;
+    }
+    match status {
+        Some(401 | 403) => ItemFailure::SessionLost,
+        Some(404) => ItemFailure::Gone,
+        _ => ItemFailure::Failed,
+    }
+}
+
+/// Queued updates per service, in `active`'s order.
+fn per_service(
+    pairs: &HashSet<(String, ServiceId)>,
+    active: &[ServiceId],
+) -> Vec<(ServiceId, usize)> {
+    active
+        .iter()
+        .map(|&id| (id, pairs.iter().filter(|(_, s)| *s == id).count()))
+        .collect()
+}
+
+/// The non-zero counts as "mal 1, trakt 2", or "none".
+fn counts_text(counts: &[(ServiceId, usize)]) -> String {
+    let parts: Vec<String> = counts
+        .iter()
+        .filter(|&&(_, n)| n > 0)
+        .map(|(id, n)| format!("{} {n}", id.key()))
+        .collect();
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// "sent: …; still queued: …" from the per-service counts before and after
+/// a sync.
+fn sync_summary(before: &[(ServiceId, usize)], after: &[(ServiceId, usize)]) -> String {
+    let sent: Vec<(ServiceId, usize)> = before
+        .iter()
+        .map(|&(id, n)| {
+            let left = after.iter().find(|&&(a, _)| a == id).map_or(0, |&(_, m)| m);
+            (id, n.saturating_sub(left))
+        })
+        .collect();
+    format!(
+        "sent: {}; still queued: {}",
+        counts_text(&sent),
+        counts_text(after)
+    )
+}
+
+/// The quit sync's time: `QUIT_BUDGET` for a window the user closed; after a
+/// termination signal what is left of `deadline`, less `QUIT_MARGIN`.
+pub fn quit_budget(since_signal: Option<Duration>, deadline: Duration) -> Duration {
+    match since_signal {
+        None => QUIT_BUDGET,
+        Some(elapsed) => deadline
+            .saturating_sub(elapsed)
+            .saturating_sub(QUIT_MARGIN)
+            .min(QUIT_BUDGET),
+    }
 }
 
 /// Drops a settled queue row, or saves what is left of it (a row that
@@ -1924,6 +2258,39 @@ pub fn status_line(resolved: &[EpisodeResolution], active: &[ServiceId]) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn services_listeners_run_until_they_return_false() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let kept = Rc::new(Cell::new(0));
+        let gone = Rc::new(Cell::new(0));
+        let added = Rc::new(Cell::new(0));
+        on_services_changed({
+            let kept = kept.clone();
+            move || {
+                kept.set(kept.get() + 1);
+                true
+            }
+        });
+        on_services_changed({
+            let (gone, added) = (gone.clone(), added.clone());
+            move || {
+                gone.set(gone.get() + 1);
+                // Registering from inside a run must not panic on the borrowed list.
+                let added = added.clone();
+                on_services_changed(move || {
+                    added.set(added.get() + 1);
+                    true
+                });
+                false
+            }
+        });
+        run_services_listeners();
+        run_services_listeners();
+        assert_eq!((kept.get(), gone.get(), added.get()), (2, 1, 1));
+    }
 
     #[test]
     fn stale_read_is_not_cached_after_invalidation() {
@@ -2252,5 +2619,146 @@ mod tests {
         assert_eq!(backfill_anchor(&item, false), None);
         item.parent_index_number = Some(0);
         assert_eq!(backfill_anchor(&item, true), None);
+    }
+
+    #[test]
+    fn startup_and_quit_send_every_trakt_row() {
+        for kind in [FlushKind::Startup, FlushKind::Quit] {
+            assert!(
+                trakt_part_due(kind, false, 5, 1_000, 500, 1_000),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn regular_flush_sends_trakt_when_due_or_left_over() {
+        let started = 1_000;
+        // The interval is due.
+        assert!(trakt_part_due(
+            FlushKind::Regular,
+            true,
+            5,
+            started,
+            started,
+            started
+        ));
+        // A row from an earlier run.
+        assert!(trakt_part_due(
+            FlushKind::Regular,
+            false,
+            5,
+            started - 1,
+            started,
+            started
+        ));
+        // A row from this run, interval not due: held.
+        assert!(!trakt_part_due(
+            FlushKind::Regular,
+            false,
+            5,
+            started,
+            started,
+            started + 10
+        ));
+        assert!(!trakt_part_due(
+            FlushKind::Regular,
+            false,
+            0,
+            started + 5,
+            started,
+            started + 10
+        ));
+    }
+
+    #[test]
+    fn quit_only_holds_a_row_at_most_an_hour() {
+        let started = 1_000;
+        let created = started + 10;
+        let held = created + QUIT_ONLY_MAX_HOLD - 60;
+        let due = created + QUIT_ONLY_MAX_HOLD;
+        assert!(!trakt_part_due(
+            FlushKind::Regular,
+            false,
+            0,
+            created,
+            started,
+            held
+        ));
+        assert!(trakt_part_due(
+            FlushKind::Regular,
+            false,
+            0,
+            created,
+            started,
+            due
+        ));
+        // An interval setting is left to its interval.
+        assert!(!trakt_part_due(
+            FlushKind::Regular,
+            false,
+            5,
+            created,
+            started,
+            due
+        ));
+    }
+
+    #[test]
+    fn item_failures_keep_or_drop_the_row() {
+        assert_eq!(item_failure(true, Some(500)), ItemFailure::Offline);
+        assert_eq!(item_failure(false, Some(401)), ItemFailure::SessionLost);
+        assert_eq!(item_failure(false, Some(403)), ItemFailure::SessionLost);
+        assert_eq!(item_failure(false, Some(404)), ItemFailure::Gone);
+        assert_eq!(item_failure(false, Some(500)), ItemFailure::Failed);
+        assert_eq!(item_failure(false, None), ItemFailure::Failed);
+    }
+
+    #[test]
+    fn per_service_counts_in_active_order() {
+        let pairs = HashSet::from([
+            ("a".to_string(), ServiceId::Trakt),
+            ("b".to_string(), ServiceId::Trakt),
+            ("a".to_string(), ServiceId::Mal),
+        ]);
+        assert_eq!(
+            per_service(&pairs, &[ServiceId::Mal, ServiceId::Trakt]),
+            vec![(ServiceId::Mal, 1), (ServiceId::Trakt, 2)]
+        );
+    }
+
+    #[test]
+    fn sync_summary_words_sent_and_left() {
+        let before = [(ServiceId::Mal, 1), (ServiceId::Trakt, 2)];
+        assert_eq!(
+            sync_summary(&before, &[(ServiceId::Mal, 0), (ServiceId::Trakt, 1)]),
+            "sent: mal 1, trakt 1; still queued: trakt 1"
+        );
+        assert_eq!(
+            sync_summary(&before, &[(ServiceId::Mal, 0), (ServiceId::Trakt, 0)]),
+            "sent: mal 1, trakt 2; still queued: none"
+        );
+        assert_eq!(
+            sync_summary(&before, &before),
+            "sent: none; still queued: mal 1, trakt 2"
+        );
+    }
+
+    #[test]
+    fn quit_budget_fits_the_signal_deadline() {
+        let five = Duration::from_secs(5);
+        assert_eq!(quit_budget(None, five), QUIT_BUDGET);
+        assert_eq!(
+            quit_budget(Some(Duration::ZERO), five),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            quit_budget(Some(Duration::from_millis(4_600)), five),
+            Duration::ZERO
+        );
+        assert_eq!(
+            quit_budget(Some(Duration::ZERO), Duration::from_secs(60)),
+            Duration::from_secs(10)
+        );
     }
 }

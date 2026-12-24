@@ -2,6 +2,42 @@
 
 ## [Unreleased]
 
+## [1.42.0] — 2026-12-23
+
+### Added
+- Preferences → Tracking → Trakt: **Refresh episode numbering** (at every start by default, once a day, once a week or never) keeps the chips of newly aired episodes in step with Trakt
+- A Preferences button at the top right of every page, not only in Home's menu
+- A series' episode list shows each episode's summary
+- A TV library's Episodes tab has a summaries toggle in the bar above the grid that shows each episode's summary under its card
+
+### Changed
+- At startup the app reads your Trakt watched list online, so episode chips show plays from other apps right away; the Trakt library sync also runs at startup now
+- With "Only when quitting", a Trakt update waits an hour at most before it goes out
+- Sync tracking from online is now its own button on a series page, beside Download, shown only while a tracking service is on
+- Artwork shows sooner: cached images older than a week appear at once while they refresh in the background, and up to 12 images load at a time.
+- Library tiles no longer open an item menu.
+- The series page's settings button uses a sliders icon instead of a second gear.
+
+### Fixed
+- Tracking updates still queued when you close the app now go out (the window closes at once), and anything left over goes out at the next start
+- Server errors and rate limits at Trakt, MyAnimeList or Kitsu keep updates queued instead of dropping them after five tries; a failed Emby lookup no longer drops them either
+- Trakt chips of newly aired episodes now show them as watched without a manual "Sync tracking from online"
+- Moving the mouse in an open dialog such as Preferences after using a controller now shows the pointer again and hides the controller legend
+- Switching "More Libraries" in Preferences opened from another page now updates Home too
+- Going from Home to a title or library and back no longer stutters while the page loads.
+- Opening search from a library or series page no longer stutters.
+
+### Security
+- Updated bundled libraries with known security issues (TLS, JSON parsing, URL handling, SQLite)
+- A server can no longer make a download land outside the downloads folder
+- Updates are installed only from GitHub, and only when the download's checksum and the project's release signature both check out
+- The Linux launcher no longer uses a temporary folder another user could plant libraries in
+- Tracking logins accept only the answer to the login the app started
+- The SVP control socket is private to your user; a socket path someone else owns is reported in the log
+- Log files are private to your user and hide server tokens on every line
+- Titles and messages from the server and tracking services always show as plain text
+- Links from the server (trailers, remote streams) can no longer open local files or pass options to yt-dlp; only web links open in the browser
+
 ## [1.41.2] — 2026-12-12
 
 ### Fixed

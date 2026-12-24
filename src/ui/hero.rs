@@ -199,7 +199,7 @@ impl Hero {
             -1
         };
         self.details.set_height_request(reserved);
-        images::load(ui, &self.backdrop, item.backdrop(), 1920);
+        images::load_hero(ui, &self.backdrop, item.backdrop(), 1920, "hero.backdrop");
         let still = (item.item_type == "Episode")
             .then(|| item.image_tags.get("Primary").map(|_| item.landscape()))
             .flatten()
@@ -207,8 +207,20 @@ impl Hero {
         self.still_frame.set_visible(still.is_some());
         self.poster_frame.set_visible(still.is_none());
         match still {
-            Some(still) => images::load(ui, &self.still, Some(still), STILL_WIDTH as u32 * 2),
-            None => images::load(ui, &self.poster, item.poster(), POSTER_WIDTH as u32 * 2),
+            Some(still) => images::load_hero(
+                ui,
+                &self.still,
+                Some(still),
+                STILL_WIDTH as u32 * 2,
+                "hero.still",
+            ),
+            None => images::load_hero(
+                ui,
+                &self.poster,
+                item.poster(),
+                POSTER_WIDTH as u32 * 2,
+                "hero.poster",
+            ),
         }
 
         if let Some(id) = self.kicker_handler.take() {
@@ -402,88 +414,106 @@ pub fn show_related(ui: &Ui, related: &gtk::Box, item: &BaseItem) {
             )
         })
         .await;
-        let (Some(ui), Some(related)) = (weak.upgrade(), related.upgrade()) else {
-            return;
+        // Another title may have been shown meanwhile. Checked now too, so a
+        // stale reply can't replace the newest queued one.
+        let current = move |related: &gtk::Box| {
+            // SAFETY: see above.
+            unsafe {
+                related
+                    .data::<String>(RELATED_KEY)
+                    .is_some_and(|id| *id.as_ref() == wanted)
+            }
         };
-        // SAFETY: see above. Another title may have been shown meanwhile.
-        let current = unsafe {
-            related
-                .data::<String>(RELATED_KEY)
-                .is_some_and(|id| *id.as_ref() == wanted)
+        let page = match related.upgrade() {
+            Some(related) if current(&related) => related
+                .ancestor(adw::NavigationPage::static_type())
+                .and_downcast::<adw::NavigationPage>(),
+            _ => return,
         };
-        if !current {
-            return;
-        }
-        let mark = super::gamepad::mark_cursor(&related);
-        super::clear(&related);
-        if !people.is_empty() {
-            related.append(&row(
-                &ui,
-                "Cast & Crew",
-                &people,
-                Shape::Person,
-                Click::Open,
-                More::None,
-            ));
-        }
-        match included {
-            Ok(result) if !result.items.is_empty() => {
+        // Only weak refs wait in the queue.
+        let apply = move || {
+            let (Some(ui), Some(related)) = (weak.upgrade(), related.upgrade()) else {
+                return;
+            };
+            if !current(&related) {
+                return;
+            }
+            let _probe = super::frame_probe::note("hero.related");
+            let mark = super::gamepad::mark_cursor(&related);
+            super::clear(&related);
+            if !people.is_empty() {
                 related.append(&row(
                     &ui,
-                    "Included In",
-                    &result.items,
-                    Shape::Poster,
+                    "Cast & Crew",
+                    &people,
+                    Shape::Person,
                     Click::Open,
                     More::None,
                 ));
             }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("collections holding the item failed: {e:#}"),
-        }
-        match parts {
-            Ok(items) if !items.is_empty() => {
-                related.append(&row(
-                    &ui,
-                    "Parts",
-                    &items,
-                    Shape::Landscape,
-                    Click::Open,
-                    More::None,
-                ));
+            match included {
+                Ok(result) if !result.items.is_empty() => {
+                    related.append(&row(
+                        &ui,
+                        "Included In",
+                        &result.items,
+                        Shape::Poster,
+                        Click::Open,
+                        More::None,
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("collections holding the item failed: {e:#}"),
             }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("additional parts failed: {e:#}"),
-        }
-        match extras {
-            Ok(items) if !items.is_empty() => {
-                related.append(&row(
-                    &ui,
-                    "Extras",
-                    &items,
-                    Shape::Landscape,
-                    Click::Open,
-                    More::None,
-                ));
+            match parts {
+                Ok(items) if !items.is_empty() => {
+                    related.append(&row(
+                        &ui,
+                        "Parts",
+                        &items,
+                        Shape::Landscape,
+                        Click::Open,
+                        More::None,
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("additional parts failed: {e:#}"),
             }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("special features failed: {e:#}"),
-        }
-        match similar {
-            Ok(items) if !items.is_empty() => {
-                related.append(&row(
-                    &ui,
-                    "More Like This",
-                    &items,
-                    Shape::Poster,
-                    Click::Open,
-                    More::None,
-                ));
+            match extras {
+                Ok(items) if !items.is_empty() => {
+                    related.append(&row(
+                        &ui,
+                        "Extras",
+                        &items,
+                        Shape::Landscape,
+                        Click::Open,
+                        More::None,
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("special features failed: {e:#}"),
             }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("similar items failed: {e:#}"),
-        }
-        if let Some(mark) = mark {
-            mark.restore();
+            match similar {
+                Ok(items) if !items.is_empty() => {
+                    related.append(&row(
+                        &ui,
+                        "More Like This",
+                        &items,
+                        Shape::Poster,
+                        Click::Open,
+                        More::None,
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("similar items failed: {e:#}"),
+            }
+            if let Some(mark) = mark {
+                mark.restore();
+            }
+        };
+        match page {
+            Some(page) => super::when_settled(&page, "hero.related", apply),
+            None => apply(),
         }
     });
 }

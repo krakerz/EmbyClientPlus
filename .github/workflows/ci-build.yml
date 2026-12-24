@@ -54,9 +54,10 @@ jobs:
           lookup-only: true
           save-if: false
 
+      # Must match build-linux's key (see the comment there).
       - name: libmpv dependency versions
         id: mpvdeps
-        run: echo "hash=$(pacman -Q ffmpeg libplacebo libass | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        run: echo "hash=$( (pacman -Q ffmpeg libplacebo libass; pacman -Si mpv | grep '^Version') | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       - id: mpv
         uses: actions/cache/restore@v6
@@ -99,27 +100,6 @@ jobs:
           lookup-only: true
           save-if: false
 
-  probe-macos:
-    if: inputs.skip-if-cached && (inputs.platform == 'all' || inputs.platform == 'macos')
-    runs-on: macos-15
-    outputs:
-      cache-hit: ${{ steps.cache.outputs.cache-hit }}
-    steps:
-      - name: Install the toolchain
-        run: |
-          brew update
-          brew install rust
-
-      - uses: actions/checkout@v7
-
-      # same rust-cache inputs as the macos job below
-      - id: cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: macos
-          lookup-only: true
-          save-if: false
-
   linux:
     needs: probe-linux
     # runs when the probe is skipped (normal builds) or missed
@@ -149,10 +129,12 @@ jobs:
           shared-key: pr-check
           save-if: ${{ inputs.save-cache }}
 
-      # libmpv links these by soname; a cached build against older ones breaks packaging.
+      # libmpv links its libraries by soname, so a cached build against older ones
+      # breaks packaging. Arch rebuilds its own mpv whenever one of them changes
+      # soname (libdisplay-info 0.4, 2026-12-20), so that version covers the rest.
       - name: libmpv dependency versions
         id: mpvdeps
-        run: echo "hash=$(pacman -Q ffmpeg libplacebo libass | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        run: echo "hash=$( (pacman -Q ffmpeg libplacebo libass; pacman -Si mpv | grep '^Version') | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       # Restore always, save only from main's builds (PRs never write caches).
       - name: Cache libmpv
@@ -318,8 +300,11 @@ jobs:
           if-no-files-found: error
 
   macos:
-    needs: probe-macos
-    if: ${{ !cancelled() && (inputs.platform == 'all' || inputs.platform == 'macos') && needs.probe-macos.outputs.cache-hit != 'true' }}
+    # Not part of the cache refresh (skip-if-cached): GitHub is often short of
+    # macOS machines and cancels a job after ~15 min without one, which would
+    # turn main's run red after a good release. To refresh this cache, run Build
+    # by hand on main with platform macos.
+    if: ${{ !inputs.skip-if-cached && (inputs.platform == 'all' || inputs.platform == 'macos') }}
     # macos-14 is retired: jobs on it are cancelled before they start
     # ("The configuration 'macos-14-arm64-us-default' is not supported").
     runs-on: macos-15
@@ -335,7 +320,7 @@ jobs:
       - uses: actions/checkout@v7
 
       # The explicit shared-key (= this job's id) is what the key was while it
-      # was implicit, and lets probe-macos compute the same key.
+      # was implicit.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: macos

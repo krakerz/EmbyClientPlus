@@ -1,9 +1,13 @@
 //! Home: libraries, Continue Watching, Next Up, and Latest per library.
 
+use std::cell::Cell;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
+
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use super::card::Shape;
+use super::card::{self, Shape};
 use super::rows::{Click, More, row};
 use super::{Ui, clear, loading, reload_on_show, scrolled_page};
 use crate::emby::models::BaseItem;
@@ -28,6 +32,15 @@ struct HomeData {
     next_up: Vec<BaseItem>,
     /// Each library's view, with its newest items.
     latest: Vec<(BaseItem, Vec<BaseItem>)>,
+}
+
+/// What Home shows now and which load may still apply.
+#[derive(Default)]
+struct HomeState {
+    /// Bumped per load; an older reply is dropped.
+    seq: Cell<u64>,
+    /// Fingerprint of the current rows; `None` before the first build or after an error.
+    shown: Cell<Option<u64>>,
 }
 
 pub fn page(ui: &Ui) -> adw::NavigationPage {
@@ -129,14 +142,16 @@ pub fn page(ui: &Ui) -> adw::NavigationPage {
     });
     ui.set_search_starter(show_search);
 
+    let state = Rc::new(HomeState::default());
     let actions = gio::SimpleActionGroup::new();
     let refresh = gio::SimpleAction::new("refresh", None);
     refresh.connect_activate({
         let weak = ui.downgrade();
         let content = content.clone();
+        let state = state.clone();
         move |_, _| {
             if let Some(ui) = weak.upgrade() {
-                load(&ui, &content);
+                load(&ui, &content, &state);
             }
         }
     });
@@ -197,23 +212,27 @@ pub fn page(ui: &Ui) -> adw::NavigationPage {
     reload_on_show(ui, &page, {
         let weak = ui.downgrade();
         let content = content.clone();
+        let state = state.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
-                load(&ui, &content);
+                load(&ui, &content, &state);
             }
         }
     });
 
     content.append(&loading());
-    load(ui, &content);
+    load(ui, &content, &state);
     page
 }
 
-fn load(ui: &Ui, content: &gtk::Box) {
+fn load(ui: &Ui, content: &gtk::Box, state: &Rc<HomeState>) {
+    let seq = state.seq.get() + 1;
+    state.seq.set(seq);
     let client = ui.client();
     let user_id = ui.user_id();
-    let ui = ui.clone();
+    let weak = ui.downgrade();
     let content = content.clone();
+    let state = state.clone();
     glib::spawn_future_local(async move {
         let result = spawn_tokio(async move {
             let (views, folders, settings, resume, next_up) = tokio::join!(
@@ -292,19 +311,36 @@ fn load(ui: &Ui, content: &gtk::Box) {
         })
         .await;
 
-        match result {
-            Ok(data) => show(&ui, &content, data),
-            Err(e) => {
-                clear(&content);
-                tracing::warn!("Could not load home: {e:#}");
-                content.append(&unreachable(&ui, &content));
+        let page = content
+            .ancestor(adw::NavigationPage::static_type())
+            .and_downcast::<adw::NavigationPage>();
+        // Applied after any slide: a rebuild inside one stutters it. An
+        // outgoing Home queues it until it is back, by when it is stale.
+        let apply = move || {
+            let Some(ui) = weak.upgrade() else { return };
+            // A newer load started (Home came back into view again).
+            if state.seq.get() != seq {
+                return;
             }
+            match result {
+                Ok(data) => show(&ui, &content, &state, data),
+                Err(e) => {
+                    state.shown.set(None);
+                    clear(&content);
+                    tracing::warn!("Could not load home: {e:#}");
+                    content.append(&unreachable(&ui, &content, &state));
+                }
+            }
+        };
+        match page {
+            Some(page) => super::when_settled(&page, "home.show", apply),
+            None => apply(),
         }
     });
 }
 
 /// Home when the server can't be reached: try again, or watch downloads.
-fn unreachable(ui: &Ui, content: &gtk::Box) -> adw::StatusPage {
+fn unreachable(ui: &Ui, content: &gtk::Box, state: &Rc<HomeState>) -> adw::StatusPage {
     let buttons = gtk::Box::builder()
         .spacing(12)
         .halign(gtk::Align::Center)
@@ -315,11 +351,12 @@ fn unreachable(ui: &Ui, content: &gtk::Box) -> adw::StatusPage {
         .build();
     retry.connect_clicked({
         let (weak, content) = (ui.downgrade(), content.downgrade());
+        let state = state.clone();
         move |_| {
             if let (Some(ui), Some(content)) = (weak.upgrade(), content.upgrade()) {
                 clear(&content);
                 content.append(&loading());
-                load(&ui, &content);
+                load(&ui, &content, &state);
             }
         }
     });
@@ -426,18 +463,45 @@ fn more_libraries(ui: &Ui, hidden: Vec<BaseItem>) -> gtk::Button {
     button
 }
 
-fn show(ui: &Ui, content: &gtk::Box, data: HomeData) {
-    // Home rebuilds every time it comes back into view: the cursor returns
-    // to its spot (same row, same card) instead of the first tile.
-    let mark = content
+fn show(ui: &Ui, content: &gtk::Box, state: &HomeState, data: HomeData) {
+    let _probe = super::frame_probe::note("home.show");
+    let settings = crate::config::Settings::load().unwrap_or_default();
+    let show_more = settings.home.show_more_libraries;
+    let episodes = Shape::episodes_from(&settings);
+    let print = fingerprint(
+        &data,
+        &Inputs {
+            show_more,
+            episodes,
+            ui_scale: super::ui_scale(),
+            data_generation: ui.data_generation(),
+        },
+        |item| {
+            super::downloads::can_download(item)
+                && crate::downloads::is_downloaded(ui.server_id(), &item.id)
+        },
+    );
+    // Nothing on it changed: keep the widgets, and focus stays put.
+    if state.shown.get() == Some(print) {
+        tracing::debug!("home.show skipped: unchanged");
+        return;
+    }
+    // Rebuilt: the cursor returns to its spot (same row, same card) instead
+    // of the first tile. Focus in the header (the search field) isn't
+    // touched by the rebuild and stays: re-grabbing it would select the
+    // typed text, and a card would close Steam's keyboard.
+    let page = content
         .ancestor(adw::NavigationPage::static_type())
-        .and_downcast::<adw::NavigationPage>()
+        .and_downcast::<adw::NavigationPage>();
+    let in_header = content
+        .root()
+        .and_then(|root| root.focus())
+        .zip(page.as_ref())
+        .is_some_and(|(focus, page)| focus.is_ancestor(page) && !focus.is_ancestor(content));
+    let mark = page
+        .filter(|_| !in_header)
         .and_then(|page| super::gamepad::mark_page_cursor(&page));
     clear(content);
-    let show_more = crate::config::Settings::load()
-        .unwrap_or_default()
-        .home
-        .show_more_libraries;
     let more =
         (show_more && !data.hidden.is_empty()).then(|| more_libraries(ui, data.hidden.clone()));
     if !data.views.is_empty() || more.is_some() {
@@ -456,7 +520,7 @@ fn show(ui: &Ui, content: &gtk::Box, data: HomeData) {
             ui,
             "Continue Watching",
             &data.resume,
-            Shape::for_episodes(),
+            episodes,
             Click::Resume,
             More::Resume(None),
         ));
@@ -466,7 +530,7 @@ fn show(ui: &Ui, content: &gtk::Box, data: HomeData) {
             ui,
             "Next Up",
             &data.next_up,
-            Shape::for_episodes(),
+            episodes,
             Click::Open,
             More::NextUp(None),
         ));
@@ -485,9 +549,71 @@ fn show(ui: &Ui, content: &gtk::Box, data: HomeData) {
             More::Library(Box::new(library.clone())),
         ));
     }
+    state.shown.set(Some(print));
     if let Some(mark) = mark {
         mark.restore();
     }
+}
+
+/// What besides the data decides how Home looks.
+struct Inputs {
+    show_more: bool,
+    episodes: Shape,
+    ui_scale: f64,
+    data_generation: u64,
+}
+
+/// A hash of everything Home renders, in the order `show` builds it, so an
+/// unchanged reload can skip the rebuild. `downloaded` is the card badge.
+fn fingerprint(data: &HomeData, inputs: &Inputs, downloaded: impl Fn(&BaseItem) -> bool) -> u64 {
+    let mut h = DefaultHasher::new();
+    // `show_more` only shows with hidden libraries to show.
+    let more = inputs.show_more && !data.hidden.is_empty();
+    more.hash(&mut h);
+    std::mem::discriminant(&inputs.episodes).hash(&mut h);
+    inputs.ui_scale.to_bits().hash(&mut h);
+    inputs.data_generation.hash(&mut h);
+    let row = |h: &mut DefaultHasher, title: &str, items: &[BaseItem], shape: Shape| {
+        title.hash(h);
+        items.len().hash(h);
+        for item in items {
+            item.id.hash(h);
+            item.item_type.hash(h);
+            item.is_folder().hash(h);
+            card::labels(item, shape).hash(h);
+            // `ImageRef` holds no map, so its Debug form is stable; a whole
+            // `BaseItem`'s isn't (HashMap fields).
+            format!("{:?}", card::card_image(item, shape)).hash(h);
+            item.progress().map(f64::to_bits).hash(h);
+            item.resume_ticks().hash(h);
+            item.played().hash(h);
+            item.unplayed_count().hash(h);
+            item.is_favorite().hash(h);
+            downloaded(item).hash(h);
+        }
+    };
+    row(&mut h, "Libraries", &data.views, Shape::Landscape);
+    if more {
+        data.hidden.len().hash(&mut h);
+        for library in &data.hidden {
+            library.id.hash(&mut h);
+            library.name.hash(&mut h);
+        }
+    }
+    row(&mut h, "Continue Watching", &data.resume, inputs.episodes);
+    row(&mut h, "Next Up", &data.next_up, inputs.episodes);
+    for (library, items) in &data.latest {
+        library.id.hash(&mut h);
+        library.name.hash(&mut h);
+        library.collection_type.hash(&mut h);
+        let shape = if library.collection_type.as_deref() == Some("music") {
+            Shape::Square
+        } else {
+            Shape::Poster
+        };
+        row(&mut h, "Latest", items, shape);
+    }
+    h.finish()
 }
 
 /// Reset, smaller, bigger: the UI scale, saved for the next start.
@@ -561,4 +687,99 @@ fn ui_scale_buttons(ui: &Ui) -> gtk::Box {
     });
     bigger.connect_clicked(move |_| change(Some(super::ui_scale() + super::UI_SCALE_STEP)));
     buttons
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emby::models::UserItemData;
+
+    fn item(id: &str) -> BaseItem {
+        BaseItem {
+            id: id.into(),
+            name: format!("Item {id}"),
+            item_type: "Movie".into(),
+            ..Default::default()
+        }
+    }
+
+    fn data() -> HomeData {
+        HomeData {
+            views: vec![item("lib")],
+            hidden: Vec::new(),
+            resume: vec![item("a"), item("b")],
+            next_up: vec![item("c")],
+            latest: vec![(item("lib"), vec![item("d")])],
+        }
+    }
+
+    fn inputs() -> Inputs {
+        Inputs {
+            show_more: false,
+            episodes: Shape::Landscape,
+            ui_scale: 1.0,
+            data_generation: 3,
+        }
+    }
+
+    fn print(data: &HomeData, inputs: &Inputs) -> u64 {
+        fingerprint(data, inputs, |_| false)
+    }
+
+    #[test]
+    fn equal_data_gives_an_equal_print() {
+        assert_eq!(print(&data(), &inputs()), print(&data(), &inputs()));
+    }
+
+    #[test]
+    fn what_a_card_shows_changes_the_print() {
+        let base = print(&data(), &inputs());
+
+        let mut played = data();
+        played.resume[0].user_data = Some(UserItemData {
+            played: true,
+            ..Default::default()
+        });
+        assert_ne!(print(&played, &inputs()), base, "played");
+
+        let mut art = data();
+        art.next_up[0]
+            .image_tags
+            .insert("Primary".into(), "new-tag".into());
+        assert_ne!(print(&art, &inputs()), base, "image tag");
+
+        let mut swapped = data();
+        swapped.resume.swap(0, 1);
+        assert_ne!(print(&swapped, &inputs()), base, "row order");
+
+        let downloaded = fingerprint(&data(), &inputs(), |item| item.id == "d");
+        assert_ne!(downloaded, base, "downloaded badge");
+    }
+
+    #[test]
+    fn inputs_change_the_print() {
+        let base = print(&data(), &inputs());
+        let scaled = Inputs {
+            ui_scale: 1.1,
+            ..inputs()
+        };
+        assert_ne!(print(&data(), &scaled), base, "ui_scale");
+        let changed = Inputs {
+            data_generation: 4,
+            ..inputs()
+        };
+        assert_ne!(print(&data(), &changed), base, "data_generation");
+    }
+
+    #[test]
+    fn show_more_counts_only_with_hidden_libraries() {
+        let more = Inputs {
+            show_more: true,
+            ..inputs()
+        };
+        assert_eq!(print(&data(), &more), print(&data(), &inputs()));
+        let mut hidden = data();
+        hidden.hidden.push(item("secret"));
+        assert_ne!(print(&hidden, &more), print(&hidden, &inputs()));
+    }
 }

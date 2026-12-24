@@ -41,9 +41,6 @@ const SEND_CHUNK: usize = 300;
 pub(super) enum Scan {
     /// Newest plays until known rows appear (a full read once a week).
     Incremental,
-    /// Newest plays until known rows appear, never upgraded to a full read
-    /// (the quit sync has seconds, not minutes).
-    Quick,
     /// Every page.
     Full,
 }
@@ -274,6 +271,9 @@ impl Tracker {
         let mut start = 0;
         let mut complete = false;
         loop {
+            if self.is_quitting() {
+                bail!("the app is closing");
+            }
             self.set_library_progress(format!("Reading the Emby library… {}", report.listed));
             let page = match session
                 .client
@@ -525,6 +525,9 @@ impl Tracker {
         let mut done = 0;
         let mut last: Option<Instant> = None;
         for batch in to_send.chunks(SEND_CHUNK) {
+            if self.is_quitting() {
+                bail!("the app is closing");
+            }
             self.set_library_progress(format!("Sending {done}/{total}…"));
             if let Some(sent) = last {
                 tokio::time::sleep(TRAKT_GAP.saturating_sub(sent.elapsed())).await;
@@ -569,6 +572,7 @@ impl Tracker {
         match self.report(ServiceId::Trakt, error) {
             Failure::LoggedOut => "logged out of Trakt".to_string(),
             Failure::Network => "no connection to Trakt".to_string(),
+            Failure::Unavailable => "Trakt is unavailable right now".to_string(),
             Failure::Other => format!("Trakt: {error:#}"),
         }
     }
@@ -757,7 +761,6 @@ mod tests {
             effective_scan(Scan::Incremental, Some(now - 60), now),
             Scan::Incremental
         );
-        assert_eq!(effective_scan(Scan::Quick, None, now), Scan::Quick);
         assert_eq!(effective_scan(Scan::Full, Some(now), now), Scan::Full);
     }
 

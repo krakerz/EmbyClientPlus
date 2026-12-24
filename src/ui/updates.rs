@@ -30,6 +30,7 @@ pub fn check_on_startup(toasts: &adw::ToastOverlay) {
                 crate::APP_NAME,
                 found.version
             ))
+            .use_markup(false)
             .button_label("Update")
             .timeout(10)
             .build();
@@ -73,6 +74,7 @@ const PROGRESS_TICK: std::time::Duration = std::time::Duration::from_millis(150)
 fn install(toasts: &adw::ToastOverlay, kind: InstallKind, found: Update) {
     let downloading = adw::Toast::builder()
         .title(format!("Downloading {}…", found.version))
+        .use_markup(false)
         .timeout(0)
         .build();
     toasts.add_toast(downloading.clone());
@@ -92,6 +94,7 @@ fn install(toasts: &adw::ToastOverlay, kind: InstallKind, found: Update) {
             Ok(()) => {
                 let toast = adw::Toast::builder()
                     .title(format!("Updated to {}", found.version))
+                    .use_markup(false)
                     .button_label("Restart")
                     .timeout(0)
                     .build();
@@ -122,17 +125,17 @@ fn restart(kind: &InstallKind) {
 }
 
 fn notice(text: &str) -> adw::Toast {
-    adw::Toast::builder()
-        .title(glib::markup_escape_text(text))
-        .timeout(super::TOAST_SECONDS)
-        .build()
+    super::make_toast(text)
 }
 
 /// Preferences → Updates.
 pub fn preferences_group(toasts: &adw::ToastOverlay) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder().title("Updates").build();
     let kind = update::install_kind();
-    let version = adw::ActionRow::builder().title("Updates").build();
+    let version = adw::ActionRow::builder()
+        .title("Updates")
+        .use_markup(false)
+        .build();
     let button = gtk::Button::builder()
         .label("Check for Updates")
         .valign(gtk::Align::Center)
@@ -202,9 +205,7 @@ pub fn preferences_group(toasts: &adw::ToastOverlay) -> adw::PreferencesGroup {
                     found.replace(Some(update));
                 }
                 Ok(None) => version.set_subtitle("Up to date"),
-                Err(e) => {
-                    version.set_subtitle(&glib::markup_escape_text(&format!("Couldn't check: {e}")))
-                }
+                Err(e) => version.set_subtitle(&format!("Couldn't check: {e}")),
             }
         });
     });
@@ -257,7 +258,7 @@ fn install_from_dialog(
             }
             Err(e) => {
                 tracing::warn!("update failed: {e:#}");
-                row.set_subtitle(&glib::markup_escape_text(&format!("Update failed: {e}")));
+                row.set_subtitle(&format!("Update failed: {e}"));
                 button.set_label("Check for Updates");
                 button.set_sensitive(true);
                 if let Some(dialog) = dialog.upgrade() {

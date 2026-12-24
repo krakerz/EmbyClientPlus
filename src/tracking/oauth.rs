@@ -117,6 +117,15 @@ fn route(
             // The token is in the URL fragment; the page posts it back.
             return (Response::new("200 OK", RELAY_PAGE), None);
         }
+        if request.query.get("state").map(String::as_str) != Some(state) {
+            return (
+                Response::new(
+                    "400 Bad Request",
+                    page("This login link is stale; start again from the app"),
+                ),
+                None,
+            );
+        }
         if let Some(error) = request.query.get("error") {
             let detail = request
                 .query
@@ -126,15 +135,6 @@ fn route(
             return (
                 Response::new("200 OK", page(&format!("Login cancelled: {detail}"))),
                 Some(Err(anyhow!("Login cancelled: {detail}"))),
-            );
-        }
-        if request.query.get("state").map(String::as_str) != Some(state) {
-            return (
-                Response::new(
-                    "400 Bad Request",
-                    page("This login link is stale; start again from the app"),
-                ),
-                Some(Err(anyhow!("The login link was stale"))),
             );
         }
         return (
@@ -149,15 +149,8 @@ fn route(
         {
             return (Response::new("403 Forbidden", "forbidden"), None);
         }
-        if request
-            .body
-            .get("state")
-            .is_some_and(|got| got.as_str() != state)
-        {
-            return (
-                Response::new("400 Bad Request", "stale"),
-                Some(Err(anyhow!("The login link was stale"))),
-            );
+        if request.body.get("state").map(String::as_str) != Some(state) {
+            return (Response::new("400 Bad Request", "stale"), None);
         }
         if !request.body.contains_key("access_token") {
             return (
@@ -340,11 +333,60 @@ mod tests {
     }
 
     #[test]
-    fn bad_state_and_denied_are_errors() {
+    fn wrong_or_missing_state_is_rejected_and_keeps_waiting() {
         let (response, outcome) = route(&get("/callback/mal?code=abc&state=nope"), "mal", "s1");
-        assert!(outcome.unwrap().is_err());
+        assert!(outcome.is_none());
         assert!(response.status.starts_with("400"));
-        let (_, outcome) = route(&get("/callback/mal?error=access_denied"), "mal", "s1");
+
+        let (response, outcome) = route(&get("/callback/mal?code=abc"), "mal", "s1");
+        assert!(outcome.is_none());
+        assert!(response.status.starts_with("400"));
+
+        let (response, outcome) = route(
+            &post(
+                "/callback/anilist/token",
+                Some("http://localhost:29417"),
+                "access_token=tok",
+            ),
+            "anilist",
+            "s1",
+        );
+        assert!(outcome.is_none());
+        assert!(response.status.starts_with("400"));
+
+        let (response, outcome) = route(
+            &post(
+                "/callback/anilist/token",
+                Some("http://localhost:29417"),
+                "access_token=tok&state=wrong",
+            ),
+            "anilist",
+            "s1",
+        );
+        assert!(outcome.is_none());
+        assert!(response.status.starts_with("400"));
+    }
+
+    #[test]
+    fn error_requires_matching_state() {
+        let (response, outcome) = route(&get("/callback/mal?error=access_denied"), "mal", "s1");
+        assert!(outcome.is_none());
+        assert!(response.status.starts_with("400"));
+
+        let (response, outcome) = route(
+            &get("/callback/mal?error=access_denied&state=wrong"),
+            "mal",
+            "s1",
+        );
+        assert!(outcome.is_none());
+        assert!(response.status.starts_with("400"));
+
+        let (response, outcome) = route(
+            &get("/callback/mal?error=access_denied&state=s1"),
+            "mal",
+            "s1",
+        );
+        assert!(response.status.starts_with("200"));
         assert!(outcome.unwrap().is_err());
     }
 

@@ -9,10 +9,23 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
+use ed25519_dalek::{SIGNATURE_LENGTH, Signature, VerifyingKey};
 use serde::Deserialize;
 
 const LATEST_RELEASE: &str = "https://api.github.com/repos/krakerz/EmbyClientPlus/releases/latest";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
+
+/// The Ed25519 public key (base64 of the raw 32 bytes) every release asset
+/// must be signed with. CI signs with its private half, the
+/// `RELEASE_SIGNING_KEY` Actions secret.
+const UPDATE_PUBLIC_KEY: &str = include_str!("../packaging/release-signing.pub");
+
+/// The release asset holding the raw Ed25519 signature of `<asset>`.
+const SIGNATURE_SUFFIX: &str = ".sig";
+
+/// Download cap for a signature asset; a valid one is exactly
+/// [`SIGNATURE_LENGTH`] bytes.
+const MAX_SIGNATURE_BYTES: usize = 1024;
 
 /// How this copy was installed, which decides what an update replaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +87,8 @@ pub struct Update {
     asset_url: String,
     /// The asset's checksum (`sha256:<hex>`), checked after downloading.
     digest: Option<String>,
+    /// Where the asset's `.sig` is, when the release has one.
+    signature_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,18 +107,142 @@ struct AssetJson {
     digest: Option<String>,
 }
 
-fn client() -> Result<reqwest::Client> {
+/// Where update data may come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// GitHub's API and download hosts, over HTTPS.
+    GitHub,
+    /// A local test server (`EMBYCLIENTPLUS_UPDATE_URL`), plain HTTP allowed.
+    Loopback,
+}
+
+/// Which [`Source`] `url` is, or an error for any other host or scheme: an
+/// update runs whatever it downloads.
+fn source_of(url: &str) -> Result<Source> {
+    let parsed =
+        reqwest::Url::parse(url).with_context(|| format!("invalid update address {url}"))?;
+    let host = parsed.host_str().unwrap_or_default();
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let github =
+        matches!(host, "github.com" | "api.github.com") || host.ends_with(".githubusercontent.com");
+    match parsed.scheme() {
+        "http" | "https" if loopback => Ok(Source::Loopback),
+        "https" if github => Ok(Source::GitHub),
+        _ => bail!("refusing to update from {url}: not a GitHub address"),
+    }
+}
+
+/// A client for `url`, refused unless it's a trusted [`Source`].
+fn client(url: &str) -> Result<reqwest::Client> {
+    let source = source_of(url)?;
     reqwest::Client::builder()
         .user_agent(format!("EmbyClientPlus/{CURRENT}"))
+        // Also holds for redirects (GitHub sends downloads on to its CDN).
+        .https_only(source == Source::GitHub)
         .build()
         .context("couldn't create the HTTP client")
+}
+
+/// The hex SHA-256 the download must match. An asset without one isn't
+/// installed: nothing else shows the file is the one GitHub published.
+fn expected_sha256(digest: Option<&str>) -> Result<&str> {
+    digest
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .map(str::trim)
+        .filter(|hex| !hex.is_empty())
+        .context("the release has no checksum for this download, so it can't be verified")
+}
+
+/// The update signing key from `release-signing.pub`'s text: base64 of the
+/// raw 32-byte Ed25519 key.
+fn decode_public_key(text: &str) -> Result<VerifyingKey> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(text.trim())
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .and_then(|bytes| VerifyingKey::from_bytes(&bytes).ok())
+        .context(
+            "this build has no update signing key, so updates can't be verified; \
+             download the new version from the releases page",
+        )
+}
+
+/// Where the update's signature is. An asset without one isn't installed:
+/// only the signature shows the project published it.
+fn signature_url(update: &Update) -> Result<&str> {
+    update.signature_url.as_deref().context(
+        "this release isn't signed, so it can't be verified; \
+         update manually from the releases page",
+    )
+}
+
+/// An update's signature and the key it must verify against.
+struct SignatureCheck {
+    key: VerifyingKey,
+    signature: Signature,
+}
+
+impl SignatureCheck {
+    /// `signature` is a `.sig` asset's bytes: a raw Ed25519 signature.
+    fn new(key: VerifyingKey, signature: &[u8]) -> Result<Self> {
+        let bytes = <[u8; SIGNATURE_LENGTH]>::try_from(signature)
+            .ok()
+            .context("the release's signature file is malformed")?;
+        Ok(Self {
+            key,
+            signature: Signature::from_bytes(&bytes),
+        })
+    }
+
+    /// Strict verification refuses the malleable and small-order forms plain
+    /// Ed25519 verification lets through.
+    fn verify(&self, data: &[u8]) -> Result<()> {
+        self.key
+            .verify_strict(data, &self.signature)
+            .context("the download's signature isn't valid, so it wasn't installed")
+    }
+}
+
+/// Downloads `update`'s signature, before the asset itself is downloaded.
+async fn signature_check(update: &Update) -> Result<SignatureCheck> {
+    let key = decode_public_key(UPDATE_PUBLIC_KEY)?;
+    let url = signature_url(update)?;
+    let signature = fetch_small(url, MAX_SIGNATURE_BYTES)
+        .await
+        .context("couldn't download the release's signature")?;
+    SignatureCheck::new(key, &signature)
+}
+
+/// `url`'s body, refused when it's over `limit` bytes.
+async fn fetch_small(url: &str, limit: usize) -> Result<Vec<u8>> {
+    let mut response = client(url)?.get(url).send().await?.error_for_status()?;
+    let too_big = || anyhow::anyhow!("{url} is larger than {limit} bytes");
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(too_big());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            return Err(too_big());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// The newer release for this install, if any.
 pub async fn check(kind: &InstallKind) -> Result<Option<Update>> {
     let url =
         std::env::var("EMBYCLIENTPLUS_UPDATE_URL").unwrap_or_else(|_| LATEST_RELEASE.to_string());
-    let release: ReleaseJson = client()?
+    let release: ReleaseJson = client(&url)?
         .get(&url)
         .send()
         .await
@@ -142,12 +281,22 @@ fn pick_update(
         InstallKind::AppImage(_) => appimage_suffix,
         InstallKind::Source => return None,
     };
-    let asset = release.assets.iter().find(|a| a.name.ends_with(suffix))?;
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.name.ends_with(suffix) && !a.name.ends_with(SIGNATURE_SUFFIX))?;
+    let signature_name = format!("{}{SIGNATURE_SUFFIX}", asset.name);
+    let signature_url = release
+        .assets
+        .iter()
+        .find(|a| a.name == signature_name)
+        .map(|a| a.browser_download_url.clone());
     Some(Update {
         version: release.tag_name.trim_start_matches('v').to_string(),
         asset_name: asset.name.clone(),
         asset_url: asset.browser_download_url.clone(),
         digest: asset.digest.clone(),
+        signature_url,
     })
 }
 
@@ -182,10 +331,14 @@ fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
 /// Downloads `update` and swaps it in. The running process keeps its
 /// (now unlinked) files; a restart picks up the new version.
 pub async fn apply(kind: &InstallKind, update: &Update, progress: &Progress) -> Result<()> {
+    if *kind == InstallKind::Source {
+        bail!("updates apply to installed builds only");
+    }
+    let signature = signature_check(update).await?;
     match kind {
-        InstallKind::Archive(root) => apply_archive(root, update, progress).await,
-        InstallKind::MacApp(app) => apply_mac_app(app, update, progress).await,
-        InstallKind::AppImage(path) => apply_appimage(path, update, progress).await,
+        InstallKind::Archive(root) => apply_archive(root, update, &signature, progress).await,
+        InstallKind::MacApp(app) => apply_mac_app(app, update, &signature, progress).await,
+        InstallKind::AppImage(path) => apply_appimage(path, update, &signature, progress).await,
         InstallKind::Source => bail!("updates apply to installed builds only"),
     }
 }
@@ -239,10 +392,16 @@ impl Progress {
 }
 
 /// Streams `url` to `to`, counting into `progress` as it goes, and checks
-/// it against `digest` (`sha256:<hex>`) when there is one. A failed download
-/// leaves no file behind.
-async fn download(url: &str, to: &Path, progress: &Progress, digest: Option<&str>) -> Result<()> {
-    let result = download_inner(url, to, progress, digest).await;
+/// it against `sha256` (hex) and `signature`. A failed download leaves no
+/// file behind.
+async fn download(
+    url: &str,
+    to: &Path,
+    progress: &Progress,
+    sha256: &str,
+    signature: &SignatureCheck,
+) -> Result<()> {
+    let result = download_inner(url, to, progress, sha256, signature).await;
     if result.is_err() {
         let _ = std::fs::remove_file(to);
     }
@@ -253,11 +412,12 @@ async fn download_inner(
     url: &str,
     to: &Path,
     progress: &Progress,
-    digest: Option<&str>,
+    sha256: &str,
+    signature: &SignatureCheck,
 ) -> Result<()> {
     use sha2::Digest;
     use std::io::Write;
-    let mut response = client()?
+    let mut response = client(url)?
         .get(url)
         .send()
         .await
@@ -282,27 +442,29 @@ async fn download_inner(
     }
     file.flush()
         .with_context(|| format!("couldn't write {}", to.display()))?;
-    if let Some(expected) = digest.and_then(|d| d.strip_prefix("sha256:")) {
-        let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if !actual.eq_ignore_ascii_case(expected.trim()) {
-            bail!("the download is corrupt (checksum mismatch)");
-        }
+    drop(file);
+    let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if !actual.eq_ignore_ascii_case(sha256) {
+        bail!("the download is corrupt (checksum mismatch)");
     }
-    Ok(())
+    // ed25519-dalek streams only behind its `hazmat` feature, so the whole
+    // file is read back and checked at once.
+    let data = std::fs::read(to).with_context(|| format!("couldn't read {}", to.display()))?;
+    signature.verify(&data)
 }
 
 /// Downloads `update` into `staging` (made fresh) and unpacks it there.
-async fn fetch_and_unpack(staging: &Path, update: &Update, progress: &Progress) -> Result<()> {
+async fn fetch_and_unpack(
+    staging: &Path,
+    update: &Update,
+    signature: &SignatureCheck,
+    progress: &Progress,
+) -> Result<()> {
     let _ = std::fs::remove_dir_all(staging);
     std::fs::create_dir_all(staging)?;
     let archive = staging.join(&update.asset_name);
-    download(
-        &update.asset_url,
-        &archive,
-        progress,
-        update.digest.as_deref(),
-    )
-    .await?;
+    let sha256 = expected_sha256(update.digest.as_deref())?;
+    download(&update.asset_url, &archive, progress, sha256, signature).await?;
     // bsdtar (Windows 10+, macOS) and GNU tar both pick the format themselves.
     let mut tar = Command::new("tar");
     tar.arg("-xf").arg(&archive).arg("-C").arg(staging);
@@ -320,10 +482,15 @@ async fn fetch_and_unpack(staging: &Path, update: &Update, progress: &Progress) 
     Ok(())
 }
 
-async fn apply_archive(root: &Path, update: &Update, progress: &Progress) -> Result<()> {
+async fn apply_archive(
+    root: &Path,
+    update: &Update,
+    signature: &SignatureCheck,
+    progress: &Progress,
+) -> Result<()> {
     // Staged inside the install so the final renames never cross filesystems.
     let staging = root.join(".update");
-    fetch_and_unpack(&staging, update, progress).await?;
+    fetch_and_unpack(&staging, update, signature, progress).await?;
     let unpacked = find_bundle(&staging)
         .with_context(|| format!("the update archive has no {BUNDLE_PROGRAM}"))?;
     if cfg!(windows) {
@@ -497,12 +664,17 @@ fn find_bundle(staging: &Path) -> Option<PathBuf> {
 }
 
 /// Swaps the whole `.app` bundle: macOS lets a running app's bundle move.
-async fn apply_mac_app(app: &Path, update: &Update, progress: &Progress) -> Result<()> {
+async fn apply_mac_app(
+    app: &Path,
+    update: &Update,
+    signature: &SignatureCheck,
+    progress: &Progress,
+) -> Result<()> {
     let parent = app
         .parent()
         .context("the app bundle has no parent folder")?;
     let staging = parent.join(".embyclientplus-update");
-    fetch_and_unpack(&staging, update, progress).await?;
+    fetch_and_unpack(&staging, update, signature, progress).await?;
     let unpacked = std::fs::read_dir(&staging)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -518,15 +690,15 @@ async fn apply_mac_app(app: &Path, update: &Update, progress: &Progress) -> Resu
     Ok(())
 }
 
-async fn apply_appimage(path: &Path, update: &Update, progress: &Progress) -> Result<()> {
+async fn apply_appimage(
+    path: &Path,
+    update: &Update,
+    signature: &SignatureCheck,
+    progress: &Progress,
+) -> Result<()> {
     let partial = path.with_extension("AppImage.part");
-    download(
-        &update.asset_url,
-        &partial,
-        progress,
-        update.digest.as_deref(),
-    )
-    .await?;
+    let sha256 = expected_sha256(update.digest.as_deref())?;
+    download(&update.asset_url, &partial, progress, sha256, signature).await?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -748,6 +920,46 @@ mod tests {
     }
 
     #[test]
+    fn updates_come_only_from_github_or_a_loopback_test_server() {
+        for ok in [
+            LATEST_RELEASE,
+            "https://github.com/krakerz/EmbyClientPlus/releases/download/v1/x.tar.gz",
+            "https://objects.githubusercontent.com/x",
+            "https://release-assets.githubusercontent.com/x",
+        ] {
+            assert_eq!(source_of(ok).unwrap(), Source::GitHub, "{ok}");
+        }
+        for local in [
+            "http://127.0.0.1:8765/latest.json",
+            "http://localhost:8765/x",
+            "http://[::1]:8765/x",
+        ] {
+            assert_eq!(source_of(local).unwrap(), Source::Loopback, "{local}");
+        }
+        for bad in [
+            "http://github.com/x",
+            "http://objects.githubusercontent.com/x",
+            "https://evil.example/x",
+            "https://github.com.evil.example/x",
+            "https://githubusercontent.com.evil.example/x",
+            "https://evilgithubusercontent.com/x",
+            "http://192.168.1.2/x",
+            "file:///tmp/x",
+            "not a url",
+        ] {
+            assert!(source_of(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_update_without_a_checksum_is_refused() {
+        assert_eq!(expected_sha256(Some("sha256:ab12")).unwrap(), "ab12");
+        assert!(expected_sha256(None).is_err());
+        assert!(expected_sha256(Some("sha256:")).is_err());
+        assert!(expected_sha256(Some("md5:ab12")).is_err());
+    }
+
+    #[test]
     fn release_assets_carry_an_optional_digest() {
         let json = r#"{"tag_name":"v9.9.9","assets":[
             {"name":"x-linux-x86_64.tar.gz","browser_download_url":"https://x/a","digest":"sha256:ab12"},
@@ -757,7 +969,9 @@ mod tests {
         assert_eq!(release.assets[1].digest, None);
     }
 
-    /// End-to-end check against a fake release server (not run by default):
+    /// End-to-end check against a fake release server (not run by default;
+    /// its assets need a `"digest": "sha256:<hex>"` and a `<asset>.sig`
+    /// signed with the key in `packaging/release-signing.pub`):
     /// `EMBYCLIENTPLUS_UPDATE_URL=http://127.0.0.1:8765/latest.json
     /// EMBYCLIENTPLUS_UPDATE_TEST_ROOT=<installed root> cargo test -- --ignored`
     #[test]
@@ -777,6 +991,134 @@ mod tests {
         assert!(!root.join(".update").exists());
     }
 
+    /// Two throwaway key pairs (private halves deleted) and their signatures
+    /// of [`SIGNED_DATA`], made with `openssl pkeyutl -sign -rawin` as in CI.
+    const TEST_KEY: &str = "8Qu57itA9E0JoGD7s7/gBNL5th7Mq/KJyeHiAjRwDyo=";
+    const SIGNED_DATA: &[u8] = b"embyclientplus test asset\n";
+    const TEST_SIGNATURE: &str =
+        "4k6054NqaBMBM7MUpWcEepPBmMBTf8bYyFJWFFj6YRbiD+ZG6ETm1mb69WSlcj92hYm1yLe9HNt7v63hWrNNCA==";
+    const OTHER_KEY: &str = "4euFvDjQbUd4H7JHmeXhq8QcvctcsuysX8sX70h3b60=";
+    const OTHER_KEY_SIGNATURE: &str =
+        "k5Vrqfyc6XQytfzsCU5yYjz3I+Fg0BFcHcAnDRTj3VVT3Ep7CfaIucdcl3fvWAndWs7l34muhil6DIrQpu1ADA==";
+
+    fn base64(text: &str) -> Vec<u8> {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .unwrap()
+    }
+
+    /// Checks `data` against `signature` (base64) the way an update does.
+    fn verify(key: &str, signature: &str, data: &[u8]) -> Result<()> {
+        SignatureCheck::new(decode_public_key(key)?, &base64(signature))?.verify(data)
+    }
+
+    #[test]
+    fn a_valid_signature_passes() {
+        verify(TEST_KEY, TEST_SIGNATURE, SIGNED_DATA).unwrap();
+        verify(OTHER_KEY, OTHER_KEY_SIGNATURE, SIGNED_DATA).unwrap();
+        // Line endings around the key text change nothing.
+        for key in [format!("{TEST_KEY}\n"), format!("{TEST_KEY}\r\n")] {
+            verify(&key, TEST_SIGNATURE, SIGNED_DATA).unwrap();
+        }
+    }
+
+    #[test]
+    fn tampered_data_fails() {
+        let mut flipped = SIGNED_DATA.to_vec();
+        flipped[0] ^= 1;
+        let mut appended = SIGNED_DATA.to_vec();
+        appended.push(b'x');
+        for data in [&flipped[..], &appended, b""] {
+            let err = verify(TEST_KEY, TEST_SIGNATURE, data).unwrap_err();
+            assert!(err.to_string().contains("signature isn't valid"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn a_signature_by_another_key_fails() {
+        for (key, signature) in [(TEST_KEY, OTHER_KEY_SIGNATURE), (OTHER_KEY, TEST_SIGNATURE)] {
+            let err = verify(key, signature, SIGNED_DATA).unwrap_err();
+            assert!(err.to_string().contains("signature isn't valid"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn signatures_of_the_wrong_length_are_refused() {
+        let signature = base64(TEST_SIGNATURE);
+        let mut long = signature.clone();
+        long.push(0);
+        for bad in [&[][..], &signature[..63], &long] {
+            let err = SignatureCheck::new(decode_public_key(TEST_KEY).unwrap(), bad)
+                .err()
+                .expect("a signature that isn't 64 bytes must be refused");
+            assert!(err.to_string().contains("malformed"), "{} bytes", bad.len());
+        }
+    }
+
+    #[test]
+    fn malformed_keys_mean_no_signing_key() {
+        let raw = base64(TEST_KEY);
+        let encode = |bytes: &[u8]| {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        };
+        let mut long = raw.clone();
+        long.push(0);
+        for bad in [
+            String::new(),
+            "\n".into(),
+            "not base64!".into(),
+            encode(&raw[..31]),
+            encode(&long),
+        ] {
+            let err = decode_public_key(&bad).unwrap_err();
+            assert!(err.to_string().contains("no update signing key"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_shipped_key_decodes() {
+        decode_public_key(UPDATE_PUBLIC_KEY).unwrap();
+    }
+
+    #[test]
+    fn an_unsigned_release_is_refused() {
+        let archive = InstallKind::Archive("/x".into());
+        let update = pick_update(&release("0.6.0"), &archive, "0.5.0", MAIN).unwrap();
+        let err = signature_url(&update).unwrap_err();
+        assert!(err.to_string().contains("isn't signed"), "{err:#}");
+    }
+
+    #[test]
+    fn picks_the_signature_next_to_the_asset_and_never_a_signature_as_asset() {
+        let appimage = InstallKind::AppImage("/x.AppImage".into());
+        let mut signed = release("v0.6.0");
+        // Signatures listed first, and one whose name ends like an asset.
+        let mut assets: Vec<AssetJson> = signed
+            .assets
+            .iter()
+            .map(|a| AssetJson {
+                name: format!("{}{SIGNATURE_SUFFIX}", a.name),
+                browser_download_url: format!("{}.sig", a.browser_download_url),
+                digest: None,
+            })
+            .collect();
+        assets.push(AssetJson {
+            name: format!("x.sig{MAIN}{SIGNATURE_SUFFIX}"),
+            browser_download_url: "https://x/odd".into(),
+            digest: None,
+        });
+        assets.append(&mut signed.assets);
+        signed.assets = assets;
+        let update = pick_update(&signed, &appimage, "0.5.0", MAIN).unwrap();
+        assert_eq!(update.asset_name, "EmbyClientPlus-v0.6.0-x86_64.AppImage");
+        assert_eq!(signature_url(&update).unwrap(), "https://x/appimage.sig");
+        // Only signatures: nothing to install.
+        signed.assets.retain(|a| a.name.ends_with(SIGNATURE_SUFFIX));
+        assert!(pick_update(&signed, &appimage, "0.5.0", MAIN).is_none());
+    }
+
     #[test]
     fn progress_describes_known_and_unknown_sizes() {
         let progress = Progress::default();
@@ -790,16 +1132,26 @@ mod tests {
 
     /// Streams a real download and checks the count (not run by default):
     /// `EMBYCLIENTPLUS_TEST_DOWNLOAD_URL=http://127.0.0.1:8766/big.bin
+    /// EMBYCLIENTPLUS_TEST_DOWNLOAD_SHA256=<sha256sum of big.bin>
+    /// EMBYCLIENTPLUS_TEST_DOWNLOAD_PUBKEY=<release-signing.pub path>
+    /// EMBYCLIENTPLUS_TEST_DOWNLOAD_SIG=<big.bin.sig path>
     /// cargo test download_counts -- --ignored`
     #[test]
     #[ignore]
     fn download_counts_progress() {
-        let url = std::env::var("EMBYCLIENTPLUS_TEST_DOWNLOAD_URL").unwrap();
+        let env = |name| std::env::var(name).unwrap();
+        let (url, sha256) = (
+            env("EMBYCLIENTPLUS_TEST_DOWNLOAD_URL"),
+            env("EMBYCLIENTPLUS_TEST_DOWNLOAD_SHA256"),
+        );
+        let key = std::fs::read_to_string(env("EMBYCLIENTPLUS_TEST_DOWNLOAD_PUBKEY")).unwrap();
+        let sig = std::fs::read(env("EMBYCLIENTPLUS_TEST_DOWNLOAD_SIG")).unwrap();
+        let signature = SignatureCheck::new(decode_public_key(&key).unwrap(), &sig).unwrap();
         let to = std::env::temp_dir().join(format!("embyclientplus-dl-{}", std::process::id()));
         let progress = Progress::default();
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(download(&url, &to, &progress, None))
+            .block_on(download(&url, &to, &progress, &sha256, &signature))
             .unwrap();
         let size = std::fs::metadata(&to).unwrap().len();
         assert_eq!(progress.received(), size);

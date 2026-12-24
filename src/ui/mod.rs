@@ -9,6 +9,7 @@ mod details;
 mod downloads;
 mod drag_scroll;
 mod favorites;
+mod frame_probe;
 mod gamepad;
 mod hero;
 mod history;
@@ -32,6 +33,7 @@ mod scrub_preview;
 mod search;
 mod search_names;
 mod series;
+mod settle;
 mod side_by_side;
 mod standalone;
 mod stick_scroll;
@@ -47,6 +49,7 @@ pub mod window;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -60,6 +63,15 @@ use player_page::{Handlers, PlayerPage};
 
 /// Songs in an Instant Mix.
 const INSTANT_MIX_SIZE: usize = 100;
+
+/// Builds a toast whose title is never parsed as Pango markup.
+pub fn make_toast(message: &str) -> adw::Toast {
+    adw::Toast::builder()
+        .title(message)
+        .use_markup(false)
+        .timeout(TOAST_SECONDS)
+        .build()
+}
 
 /// How long notices stay on screen.
 pub const TOAST_SECONDS: u32 = 3;
@@ -144,19 +156,19 @@ impl Ui {
             let toasts = ui.inner.toasts.downgrade();
             move |message: &str| {
                 if let Some(toasts) = toasts.upgrade() {
-                    toasts.add_toast(
-                        adw::Toast::builder()
-                            .title(glib::markup_escape_text(message))
-                            .timeout(TOAST_SECONDS)
-                            .build(),
-                    );
+                    toasts.add_toast(make_toast(message));
                 }
             }
         });
         sync_markers::connect_synced();
-        ui.inner.nav.add(&home::page(&ui));
+        frame_probe::attach(&ui.inner.nav);
+        // The download badges' first scan, off the main thread.
+        crate::downloads::refresh_ids_in_background();
+        let home = home::page(&ui);
+        track_transitions(&home);
+        ui.inner.nav.add(&home);
 
-        // `nav.home` is reachable from every page's header (see `add_home_button`).
+        // `nav.home` is reachable from every page's header (see `add_header_buttons`).
         let actions = gio::SimpleActionGroup::new();
         let home = gio::SimpleAction::new("home", None);
         let nav = ui.inner.nav.downgrade();
@@ -218,12 +230,7 @@ impl Ui {
     }
 
     pub fn toast(&self, message: &str) {
-        self.inner.toasts.add_toast(
-            adw::Toast::builder()
-                .title(glib::markup_escape_text(message))
-                .timeout(TOAST_SECONDS)
-                .build(),
-        );
+        self.inner.toasts.add_toast(make_toast(message));
     }
 
     /// Reports a failed request: an expired token logs out, anything else
@@ -242,6 +249,8 @@ impl Ui {
     }
 
     fn push(&self, page: &adw::NavigationPage) {
+        // Hooked before the push so its first `showing` already counts.
+        track_transitions(page);
         self.inner.nav.push(page);
     }
 
@@ -298,11 +307,27 @@ impl Ui {
         self.push(&search::page(self, term));
     }
 
-    /// Opens the search box in Home's header (going Home first).
-    pub fn start_search(&self) {
+    /// Opens the search box in Home's header (going Home first), then runs
+    /// `after`. From another page it opens once Home's slide is over: the
+    /// header's reveal and the focus change mid-slide drop frames.
+    pub fn start_search(&self, after: impl FnOnce() + 'static) {
+        let home = self.inner.nav.find_page("home");
+        // Tracked before the pop, so this slide already holds the job back.
+        if let Some(home) = &home {
+            track_transitions(home);
+        }
         self.inner.nav.pop_to_tag("home");
-        if let Some(start) = self.inner.search_starter.borrow().clone() {
+        let Some(start) = self.inner.search_starter.borrow().clone() else {
+            return;
+        };
+        let open = move || {
+            let _probe = frame_probe::note("home.search");
             start();
+            after();
+        };
+        match home {
+            Some(home) => when_settled(&home, "home.search", open),
+            None => open(),
         }
     }
 
@@ -829,7 +854,8 @@ impl Ui {
             let resolved = crate::runtime::spawn_tokio(async move {
                 let options =
                     crate::remote::Options::from_settings(&Settings::load().unwrap_or_default());
-                tokio::task::spawn_blocking(move || crate::remote::resolve(&link, &options)).await?
+                tokio::task::spawn_blocking(move || crate::remote::resolve_link(&link, &options))
+                    .await?
             })
             .await;
             if !ui.load_is_current(load) {
@@ -868,7 +894,14 @@ impl Ui {
     /// Falls back to the browser for links mpv can't open without yt-dlp.
     fn open_in_browser(&self, url: Option<String>) {
         let Some(url) = url else { return };
-        match gio::AppInfo::launch_default_for_uri(&url, None::<&gio::AppLaunchContext>) {
+        // Server text: only web links reach the OS's URI handlers.
+        let opened = if crate::remote::is_web_link(&url) {
+            gio::AppInfo::launch_default_for_uri(&url, None::<&gio::AppLaunchContext>)
+                .map_err(|e| e.to_string())
+        } else {
+            Err("not a web link".to_string())
+        };
+        match opened {
             Ok(()) => self.toast("Opened in your browser; install yt-dlp to play trailers here"),
             Err(e) => self.toast(&format!("Couldn't open {url}: {e}")),
         }
@@ -930,6 +963,138 @@ fn reload_on_show(ui: &Ui, page: &adw::NavigationPage, reload: impl Fn() + 'stat
     });
 }
 
+const SETTLE_KEY: &str = "embyclientplus-settle";
+
+type SettleState = Rc<RefCell<settle::Settle<Box<dyn FnOnce()>>>>;
+
+/// Tracks `page`'s slides (once per page), so work for it can wait for them.
+fn track_transitions(page: &adw::NavigationPage) -> SettleState {
+    // SAFETY: this key is only ever stored and read as `SettleState`; cloned
+    // out immediately.
+    let known = unsafe {
+        page.data::<SettleState>(SETTLE_KEY)
+            .map(|state| state.as_ref().clone())
+    };
+    if let Some(state) = known {
+        return state;
+    }
+    let state = SettleState::default();
+    // SAFETY: see above.
+    unsafe { page.set_data(SETTLE_KEY, state.clone()) };
+    page.connect_showing({
+        let state = state.clone();
+        move |page| {
+            state.borrow_mut().started(Instant::now());
+            frame_probe::slide_started(page);
+            arm_deadline(page, &state);
+        }
+    });
+    page.connect_hiding({
+        let state = state.clone();
+        move |_| state.borrow_mut().started(Instant::now())
+    });
+    page.connect_shown({
+        let state = state.clone();
+        move |page| {
+            frame_probe::slide_ended(page, false);
+            let jobs = state.borrow_mut().shown();
+            for job in jobs {
+                job();
+            }
+        }
+    });
+    page.connect_hidden({
+        let state = state.clone();
+        move |page| {
+            state.borrow_mut().hidden();
+            frame_probe::slide_ended(page, true);
+        }
+    });
+    state
+}
+
+fn is_visible(page: &adw::NavigationPage) -> bool {
+    page.ancestor(adw::NavigationView::static_type())
+        .and_downcast::<adw::NavigationView>()
+        .and_then(|nav| nav.visible_page())
+        .as_ref()
+        == Some(page)
+}
+
+/// Safety net: runs queued work after a second when `shown` never comes, so
+/// no page stays blank.
+fn arm_deadline(page: &adw::NavigationPage, state: &SettleState) {
+    if state.borrow_mut().arm() {
+        schedule_deadline(page.downgrade(), state.clone(), settle::SAFETY_NET);
+    }
+}
+
+fn schedule_deadline(
+    page: glib::WeakRef<adw::NavigationPage>,
+    state: SettleState,
+    delay: Duration,
+) {
+    glib::timeout_add_local_once(delay, move || {
+        let Some(page) = page.upgrade() else {
+            return;
+        };
+        let deadline = state
+            .borrow_mut()
+            .deadline(is_visible(&page), Instant::now());
+        match deadline {
+            // A later slide of this page is still running.
+            settle::Deadline::Rearm(rest) => schedule_deadline(page.downgrade(), state, rest),
+            settle::Deadline::Run(jobs) => {
+                if !jobs.is_empty() {
+                    tracing::debug!("settle: {} job(s) ran without a shown signal", jobs.len());
+                }
+                for job in jobs {
+                    job();
+                }
+            }
+        }
+    });
+}
+
+/// Runs `f` now if `page` is visible and not sliding, else after its next
+/// `shown` (only the newest `f` per `key`).
+pub(super) fn when_settled(
+    page: &adw::NavigationPage,
+    key: &'static str,
+    f: impl FnOnce() + 'static,
+) {
+    submit_settled(page, Some(key), Box::new(f));
+}
+
+/// Resolves once `page` is visible and not sliding, or once it's dropped;
+/// callers re-check liveness after it. The future holds no page, so one popped
+/// while waiting can still be freed.
+pub(super) fn settled(page: &adw::NavigationPage) -> impl Future<Output = ()> + use<> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    // Never coalesced: two waiters on one page both get through.
+    submit_settled(
+        page,
+        None,
+        Box::new(move || {
+            let _ = tx.send(());
+        }),
+    );
+    async move {
+        let _ = rx.await;
+    }
+}
+
+fn submit_settled(page: &adw::NavigationPage, key: Option<&'static str>, job: Box<dyn FnOnce()>) {
+    let state = track_transitions(page);
+    let jobs = state.borrow_mut().submit(key, job, is_visible(page));
+    if jobs.is_empty() {
+        arm_deadline(page, &state);
+    }
+    for job in jobs {
+        job();
+    }
+}
+
 /// Re-runs `reload` when watch state changed: immediately if `page` is
 /// visible, otherwise when it's shown again (e.g. after playback).
 fn reload_on_change(ui: &Ui, page: &adw::NavigationPage, reload: impl Fn() + 'static) {
@@ -979,7 +1144,7 @@ fn scrolled_page(
         .vexpand(true)
         .build();
     if tag != Some("home") {
-        add_home_button(header);
+        add_header_buttons(header);
     }
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(header);
@@ -1114,14 +1279,21 @@ pub fn open_card_menu(widget: &gtk::Widget) -> bool {
     false
 }
 
-/// A Home button beside the header's back button, so a deep trail of pages
-/// doesn't have to be walked back one by one.
-fn add_home_button(header: &adw::HeaderBar) {
+/// Home beside the header's back button and Preferences at the end
+/// (Start and Ctrl+, open Preferences anywhere too).
+fn add_header_buttons(header: &adw::HeaderBar) {
     header.pack_start(
         &gtk::Button::builder()
             .icon_name(crate::ui::icons::HOME)
             .tooltip_text("Home")
             .action_name("nav.home")
+            .build(),
+    );
+    header.pack_end(
+        &gtk::Button::builder()
+            .icon_name(crate::ui::icons::SETTINGS)
+            .tooltip_text("Preferences")
+            .action_name("app.preferences")
             .build(),
     );
 }

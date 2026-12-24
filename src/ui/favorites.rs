@@ -122,7 +122,7 @@ pub fn view(ui: &Ui, parent_id: Option<String>, sections: Vec<Section>) -> gtk::
 pub fn page(ui: &Ui) -> adw::NavigationPage {
     let toolbar = adw::ToolbarView::new();
     let header = adw::HeaderBar::new();
-    super::add_home_button(&header);
+    super::add_header_buttons(&header);
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&view(ui, None, ALL.to_vec())));
     adw::NavigationPage::new(&toolbar, "Favorites")

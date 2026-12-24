@@ -19,7 +19,8 @@ TOOLS="packaging/tools"
 
 [ -x "$BIN" ] || { echo "missing $BIN (build with EMBYCLIENTPLUS_PORTABLE=1)" >&2; exit 1; }
 [ -e "$LIBMPV" ] || { echo "missing $LIBMPV (run scripts/build-libmpv.sh)" >&2; exit 1; }
-if readelf -d "$BIN" | grep -q "$REPO_ROOT"; then
+# Not grep -q: its early exit can SIGPIPE readelf, and pipefail would then hide the match.
+if readelf -d "$BIN" | grep -F "$REPO_ROOT" >/dev/null; then
     echo "$BIN has build-machine paths in its rpath; rebuild with EMBYCLIENTPLUS_PORTABLE=1" >&2
     exit 1
 fi
@@ -51,7 +52,7 @@ install -Dm644 "packaging/$APP_ID.svg" "$archive_root/$APP_ID.svg"
 install -Dm644 packaging/INSTALL.txt "$archive_root/INSTALL.txt"
 install -Dm755 packaging/install.sh "$archive_root/install.sh"
 install -Dm755 packaging/uninstall.sh "$archive_root/uninstall.sh"
-cp -r packaging/steam-library "$archive_root/steam-library"
+cp -R packaging/steam-library "$archive_root/steam-library"
 
 # libmpv's dependencies, since their sonames differ between distros. lib/ holds
 # what only it uses (FFmpeg, libplacebo, libass, codecs): always ours.
@@ -92,6 +93,14 @@ write_needs() {
     max_ver GLIBC "$@" >"$lib/glibc.needs"
     max_ver GLIBCXX "$@" >"$lib/fallback/libstdc++.needs"
 }
+# lib_paths drops what ldd can't find, which would ship a package that starts
+# nowhere (e.g. a libmpv linked against since-replaced sonames). Checked on the
+# staged copy, whose rpath reaches our libmpv; $BIN's only finds a system one.
+if missing="$(ldd "$archive_root/bin/embyclientplus-bin" | grep 'not found')"; then
+    echo "error: $BIN needs libraries this system doesn't have; rebuild libmpv (scripts/build-libmpv.sh):" >&2
+    echo "$missing" >&2
+    exit 1
+fi
 mkdir -p "$archive_root/lib/fallback"
 while read -r name path; do
     kind="$(lib_kind "$name")"
@@ -165,7 +174,7 @@ glib-compile-schemas "$schemas"
 icons="$appdir/usr/share/icons"
 mkdir -p "$icons/Adwaita" "$icons/hicolor"
 cp /usr/share/icons/Adwaita/index.theme "$icons/Adwaita/"
-cp -r /usr/share/icons/Adwaita/symbolic "$icons/Adwaita/"
+cp -R /usr/share/icons/Adwaita/symbolic "$icons/Adwaita/"
 cp /usr/share/icons/hicolor/index.theme "$icons/hicolor/"
 
 export LDAI_OUTPUT="$DIST/EmbyClientPlus-$VERSION-x86_64.AppImage"

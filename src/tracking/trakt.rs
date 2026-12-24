@@ -11,14 +11,15 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::config::NumberingRefresh;
 use crate::db::Db;
 
 use super::resolve::ShowIds;
 use super::tokens::{self, Tokens};
 use super::trakt_cache::{self, Disk, Snapshot};
 use super::{
-    Account, BoxFuture, Direction, HistoryEntry, LoggedOut, LoginInput, Outcome, ScrobbleAction,
-    ServiceId, TrackingService, TraktItem, TraktKind, Update, http, is_network,
+    Account, BoxFuture, Direction, HistoryEntry, HttpStatus, LoggedOut, LoginInput, Outcome,
+    ScrobbleAction, ServiceId, TrackingService, TraktItem, TraktKind, Update, http, is_network,
 };
 
 pub const API_URL: &str = "https://api.trakt.tv";
@@ -31,12 +32,27 @@ static CLIENT_ID: RwLock<String> = RwLock::new(String::new());
 static LEGACY_LOGOUT: AtomicBool = AtomicBool::new(false);
 
 const ID: ServiceId = ServiceId::Trakt;
-const REFRESH_MARGIN: i64 = 86_400;
+/// Renew this long before expiry. Trakt tokens may live only 24 h: a day's
+/// margin would renew before every call.
+const REFRESH_MARGIN: i64 = 3_600;
 /// The watched shows are re-read when a flush finds the copy older than this.
 const LIST_FRESH: Duration = Duration::from_secs(120);
 /// Any read (the sync markers too) checks the copy again past this age, so
 /// plays from other devices or apps show up while the app stays open.
 const LIST_STALE: Duration = Duration::from_secs(30 * 60);
+/// An episode id missing from a show's numbering refetches it at most this
+/// often: Trakt adds the tvdb/imdb ids of airing episodes days late.
+const NUMBERING_RECHECK: Duration = Duration::from_secs(6 * 3600);
+/// "Once a day" numbering check: 20 h, so a start at a slightly earlier time
+/// of day still counts as the next day.
+const NUMBERING_CHECK_DAILY: i64 = 20 * 3600;
+/// "Once a week" numbering check, with the same slack as the daily one.
+const NUMBERING_CHECK_WEEKLY: i64 = 6 * 86_400 + 20 * 3600;
+/// The calendar check looks this far back on every run: ids arrive days
+/// after an episode airs, so episodes aired before the last check count too.
+const CALENDAR_BACK_DAYS: i64 = 30;
+/// Days the calendar call spans: the look-back plus today (Trakt allows 33).
+const CALENDAR_DAYS: i64 = CALENDAR_BACK_DAYS + 1;
 const MAX_429_RETRIES: u32 = 2;
 const MAX_429_WAIT: Duration = Duration::from_secs(30);
 
@@ -106,11 +122,12 @@ async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
         return Ok(resp);
     }
     let body = resp.text().await.unwrap_or_default();
-    bail!(
-        "{} {status}: {}",
-        ID.label(),
-        body.chars().take(200).collect::<String>()
-    )
+    Err(HttpStatus {
+        service: ID,
+        status,
+        body: body.chars().take(200).collect(),
+    }
+    .into())
 }
 
 /// Asks Trakt for a code to show the user.
@@ -306,6 +323,68 @@ impl EpisodeMap {
             .or_else(|| ids.imdb.as_ref().and_then(|id| self.imdb.get(id)))
             .copied()
     }
+}
+
+/// Whether a show's numbering should be fetched again: a wanted episode with
+/// a tvdb/tmdb/imdb id doesn't resolve in it, and it wasn't fetched within
+/// `NUMBERING_RECHECK` (`since_fetch` `None`: loaded from the cache file).
+fn numbering_stale(map: &EpisodeMap, wanted: &[ShowIds], since_fetch: Option<Duration>) -> bool {
+    let miss = wanted.iter().any(|ids| {
+        (ids.tvdb.is_some() || ids.tmdb.is_some() || ids.imdb.is_some()) && map.find(ids).is_none()
+    });
+    miss && since_fetch.is_none_or(|age| age > NUMBERING_RECHECK)
+}
+
+/// Whether the startup sync checks Trakt's calendar for newly aired episodes
+/// (`last`: unix seconds of the last successful check). A last check in the
+/// future (the clock went back) counts as due.
+fn numbering_check_due(every: NumberingRefresh, last: Option<i64>, now: i64) -> bool {
+    let gap = match every {
+        NumberingRefresh::Never => return false,
+        NumberingRefresh::EveryStart => return true,
+        NumberingRefresh::Daily => NUMBERING_CHECK_DAILY,
+        NumberingRefresh::Weekly => NUMBERING_CHECK_WEEKLY,
+    };
+    last.is_none_or(|last| now < last || now - last >= gap)
+}
+
+/// `calendars/my/shows/<start>/<days>` for the last `CALENDAR_BACK_DAYS` days
+/// up to today (UTC).
+fn calendar_path(now: i64) -> String {
+    let (year, month, day) =
+        crate::logging::civil_from_days(now.div_euclid(86_400) - CALENDAR_BACK_DAYS);
+    format!("calendars/my/shows/{year:04}-{month:02}-{day:02}/{CALENDAR_DAYS}")
+}
+
+/// The Trakt ids of shows with a saved numbering that lacks a tvdb, tmdb or
+/// imdb id of one of their episodes in a `calendars/my/shows` answer; each
+/// once, ascending. Shows without a saved numbering are fetched when needed.
+fn stale_numbering_shows(calendar: &Value, saved: &HashMap<u64, Arc<EpisodeMap>>) -> Vec<u64> {
+    let mut stale: Vec<u64> = calendar
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let show = item.pointer("/show/ids/trakt").and_then(Value::as_u64)?;
+            let map = saved.get(&show)?;
+            let ids = item.pointer("/episode/ids")?;
+            let id = |key: &str| {
+                ids.get(key)
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+            };
+            let lacks = id("tvdb").is_some_and(|id| !map.tvdb.contains_key(&id))
+                || id("tmdb").is_some_and(|id| !map.tmdb.contains_key(&id))
+                || ids
+                    .get("imdb")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !map.imdb.contains_key(id));
+            lacks.then_some(show)
+        })
+        .collect();
+    stale.sort_unstable();
+    stale.dedup();
+    stale
 }
 
 /// The ids of every episode in a `/shows/<id>/seasons?extended=episodes` answer.
@@ -641,6 +720,16 @@ fn rfc3339(secs: i64) -> String {
     )
 }
 
+/// How a history add checks Trakt's watched list first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListCheck {
+    /// Checked against Trakt when older than two minutes (one small call;
+    /// the list only if it changed).
+    Fresh,
+    /// Whatever is in memory or the cache file, without a call (the quit sync).
+    Stored,
+}
+
 /// The parts of the cache file not mirrored by another field of [`Trakt`].
 #[derive(Default)]
 struct DiskState {
@@ -649,6 +738,9 @@ struct DiskState {
     activity: Option<String>,
     /// The raw `/sync/watched/shows` answer.
     shows: Option<Value>,
+    /// Unix seconds of the last successful calendar check for newly aired
+    /// episodes (see `refresh_airing_numbering`).
+    numbering_checked: Option<i64>,
 }
 
 pub struct Trakt {
@@ -665,8 +757,12 @@ pub struct Trakt {
     dirty: AtomicBool,
     /// The cache file's raw parts (the other parts live in `show_ids`, `numbering`).
     disk: Mutex<DiskState>,
-    /// Trakt show id → its episode numbering (stable; in the cache file).
+    /// Trakt show id → its episode numbering (in the cache file; fetched
+    /// again when an episode doesn't resolve, see `numbering_for`).
     numbering: Mutex<HashMap<u64, Arc<EpisodeMap>>>,
+    /// When this session last fetched each show's numbering from Trakt
+    /// (absent: loaded from the cache file).
+    numbering_fetched: Mutex<HashMap<u64, Instant>>,
     /// The watched movies, read once per session; dropped after our own writes.
     movies: Mutex<Option<Arc<WatchedMovies>>>,
 }
@@ -705,6 +801,7 @@ impl Trakt {
             dirty: AtomicBool::new(true),
             disk: Mutex::new(DiskState::default()),
             numbering: Mutex::new(HashMap::new()),
+            numbering_fetched: Mutex::new(HashMap::new()),
             movies: Mutex::new(None),
         }
     }
@@ -747,6 +844,10 @@ impl Trakt {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.numbering_fetched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.forget_watched();
         // The library mirror's "Trakt has it" marks belonged to the old account.
         if let Err(e) = Db::open_default().and_then(|db| db.reset_library_trakt()) {
@@ -767,6 +868,7 @@ impl Trakt {
         let stored: Disk<EpisodeMap> = trakt_cache::load(&path);
         disk.activity = stored.activity;
         disk.shows = stored.shows;
+        disk.numbering_checked = stored.numbering_checked;
         self.show_ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -796,6 +898,7 @@ impl Trakt {
             shows: disk.shows.as_ref(),
             show_ids: &show_ids,
             numbering: numbering.iter().map(|(id, map)| (*id, &**map)).collect(),
+            numbering_checked: disk.numbering_checked,
         };
         if let Err(e) = trakt_cache::save(&path, &snapshot) {
             tracing::warn!("Trakt cache not saved: {e}");
@@ -838,6 +941,10 @@ impl Trakt {
             username: current.username,
             user_id: current.user_id,
         };
+        tracing::info!(
+            "Trakt: token renewed, valid for {} h",
+            body.expires_in.unwrap_or(0) / 3600
+        );
         tokens::save(ID, &renewed)?;
         *self.lock() = Some(renewed);
         Ok(())
@@ -1080,6 +1187,74 @@ impl Trakt {
         Some(list)
     }
 
+    /// The watched shows in memory (any age), else the cache file's. Makes no
+    /// call.
+    fn stored_watched_shows(&self) -> Option<Arc<WatchedShows>> {
+        self.ensure_loaded();
+        let cached = self
+            .shows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, list)| list.clone());
+        cached.or_else(|| self.adopt_stored(None))
+    }
+
+    /// Startup: checks the watched shows against Trakt (one `last_activities`
+    /// call; the list is downloaded only if it changed).
+    pub(super) async fn refresh_watched(&self) -> Result<()> {
+        self.watched_shows(true).await.map(|_| ())
+    }
+
+    /// Startup, when `every` says it's due: re-downloads the numbering of
+    /// shows whose episodes aired in the last 30 days (Trakt's calendar) carry
+    /// ids the saved numbering lacks, as Trakt adds tvdb/imdb ids days late.
+    /// Returns how many shows were re-downloaded. Only a lost connection or
+    /// login fails it; the check time is stored once it ran through.
+    pub(super) async fn refresh_airing_numbering(&self, every: NumberingRefresh) -> Result<usize> {
+        self.ensure_loaded();
+        let now = tokens::now();
+        let last = self
+            .disk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .numbering_checked;
+        if !numbering_check_due(every, last, now) {
+            return Ok(0);
+        }
+        let calendar = self
+            .get_json(&calendar_path(now))
+            .await?
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let stale = stale_numbering_shows(
+            &calendar,
+            &self.numbering.lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        let mut refreshed = 0;
+        for trakt_id in stale {
+            match self.numbering_with(trakt_id, true).await {
+                Ok(_) => refreshed += 1,
+                Err(e) if is_network(&e) || e.chain().any(|c| c.is::<LoggedOut>()) => {
+                    return Err(e);
+                }
+                Err(e) => {
+                    tracing::warn!("Trakt numbering of show {trakt_id} not refreshed: {e:#}");
+                }
+            }
+        }
+        self.disk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .numbering_checked = Some(now);
+        self.save_cache();
+        if refreshed > 0 {
+            tracing::info!("Trakt: numbering of {refreshed} airing show(s) refreshed");
+        } else {
+            tracing::debug!("Trakt: numbering of airing shows up to date");
+        }
+        Ok(refreshed)
+    }
+
     /// GET with the bearer token; `None` on a 404.
     async fn get_json(&self, path: &str) -> Result<Option<Value>> {
         let url = format!("{API_URL}/{path}");
@@ -1164,8 +1339,15 @@ impl Trakt {
 
     /// The show's watched episodes and numbering on Trakt; `None` when Trakt
     /// doesn't know the show. `fresh` re-reads the watched list when the
-    /// session's copy is older than two minutes.
-    pub async fn show_state(&self, ids: &ShowIds, fresh: bool) -> Result<Option<ShowState>> {
+    /// session's copy is older than two minutes. `wanted`: the episodes the
+    /// caller will look up; one that doesn't resolve refetches the numbering
+    /// (see `numbering_for`).
+    pub async fn show_state(
+        &self,
+        ids: &ShowIds,
+        fresh: bool,
+        wanted: &[ShowIds],
+    ) -> Result<Option<ShowState>> {
         let list = self.watched_shows(fresh).await?;
         let (trakt_id, watched) = match list.find(ids) {
             Some(found) => found,
@@ -1174,7 +1356,7 @@ impl Trakt {
                 None => return Ok(None),
             },
         };
-        let episodes = self.numbering(trakt_id).await?;
+        let episodes = self.numbering_for(trakt_id, wanted).await?;
         Ok(Some(ShowState { watched, episodes }))
     }
 
@@ -1193,9 +1375,41 @@ impl Trakt {
         Ok(Some(ShowState { watched, episodes }))
     }
 
-    /// The show's episode numbering on Trakt (stable, cached on disk).
+    /// The show's episode numbering on Trakt (cached on disk; may lack the
+    /// ids of recently aired episodes, see `numbering_for`).
     async fn numbering(&self, trakt_id: u64) -> Result<Arc<EpisodeMap>> {
         self.numbering_with(trakt_id, false).await
+    }
+
+    /// The show's numbering, fetched again when a `wanted` episode doesn't
+    /// resolve in it (at most once per `NUMBERING_RECHECK`). A failed
+    /// refetch keeps the stored numbering.
+    async fn numbering_for(&self, trakt_id: u64, wanted: &[ShowIds]) -> Result<Arc<EpisodeMap>> {
+        let episodes = self.numbering(trakt_id).await?;
+        let due = {
+            let mut fetched = self
+                .numbering_fetched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let since_fetch = fetched.get(&trakt_id).map(Instant::elapsed);
+            let due = numbering_stale(&episodes, wanted, since_fetch);
+            if due {
+                // Claimed under the lock: concurrent reads refetch only once.
+                fetched.insert(trakt_id, Instant::now());
+            }
+            due
+        };
+        if !due {
+            return Ok(episodes);
+        }
+        tracing::debug!("Trakt numbering of show {trakt_id} misses an episode, refetching");
+        match self.numbering_with(trakt_id, true).await {
+            Ok(fresh) => Ok(fresh),
+            Err(e) => {
+                tracing::warn!("Trakt numbering of show {trakt_id} not refetched: {e:#}");
+                Ok(episodes)
+            }
+        }
     }
 
     async fn numbering_with(&self, trakt_id: u64, force: bool) -> Result<Arc<EpisodeMap>> {
@@ -1212,6 +1426,12 @@ impl Trakt {
         match known {
             Some(episodes) => Ok(episodes),
             None => {
+                // Before the GET: a failed fetch counts too, so it isn't retried
+                // on every read.
+                self.numbering_fetched
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(trakt_id, Instant::now());
                 let body = self
                     .get_json(&format!("shows/{trakt_id}/seasons?extended=episodes"))
                     .await?
@@ -1234,8 +1454,16 @@ impl Trakt {
     async fn episode_progress(
         &self,
         entries: &[&HistoryEntry],
+        check: ListCheck,
     ) -> Result<Option<HashMap<String, ShowState>>> {
-        let list = match self.watched_shows(true).await {
+        let read = match check {
+            ListCheck::Fresh => self.watched_shows(true).await,
+            ListCheck::Stored => match self.stored_watched_shows() {
+                Some(list) => Ok(list),
+                None => return Ok(None),
+            },
+        };
+        let list = match read {
             Ok(list) => list,
             Err(e) if is_network(&e) || e.chain().any(|c| c.is::<LoggedOut>()) => return Err(e),
             Err(e) => {
@@ -1243,8 +1471,9 @@ impl Trakt {
                 return Ok(None);
             }
         };
-        let mut progress: HashMap<String, ShowState> = HashMap::new();
-        let mut asked: HashSet<String> = HashSet::new();
+        // Per show (in entry order): its ids and the ids of its episodes.
+        let mut shows: Vec<(String, &ShowIds, Vec<ShowIds>)> = Vec::new();
+        let mut at: HashMap<String, usize> = HashMap::new();
         for entry in entries {
             let Some(episode) = &entry.episode else {
                 continue;
@@ -1252,13 +1481,23 @@ impl Trakt {
             let Some(key) = show_key(&episode.show) else {
                 continue;
             };
-            if !asked.insert(key.clone()) {
-                continue;
-            }
-            let Some((trakt_id, watched)) = list.find(&episode.show) else {
+            let index = *at.entry(key.clone()).or_insert_with(|| {
+                shows.push((key, &episode.show, Vec::new()));
+                shows.len() - 1
+            });
+            shows[index].2.push(episode.ids.clone());
+        }
+        let mut progress: HashMap<String, ShowState> = HashMap::new();
+        for (key, show, wanted) in shows {
+            let Some((trakt_id, watched)) = list.find(show) else {
                 continue;
             };
-            match self.numbering(trakt_id).await {
+            let numbering = match check {
+                ListCheck::Fresh => self.numbering_for(trakt_id, &wanted).await,
+                // The quit sync makes no extra calls.
+                ListCheck::Stored => self.numbering(trakt_id).await,
+            };
+            match numbering {
                 Ok(episodes) => {
                     progress.insert(key, ShowState { watched, episodes });
                 }
@@ -1277,8 +1516,9 @@ impl Trakt {
     async fn leave_out_known<'a>(
         &self,
         entries: Vec<&'a HistoryEntry>,
+        check: ListCheck,
     ) -> Result<Vec<&'a HistoryEntry>> {
-        match self.episode_progress(&entries).await? {
+        match self.episode_progress(&entries, check).await? {
             Some(progress) => Ok(leave_out_watched(&entries, &progress)),
             None => Ok(entries),
         }
@@ -1293,7 +1533,9 @@ impl Trakt {
         let progress = if episodes.is_empty() {
             HashMap::new()
         } else {
-            self.episode_progress(&episodes).await?.unwrap_or_default()
+            self.episode_progress(&episodes, ListCheck::Fresh)
+                .await?
+                .unwrap_or_default()
         };
         let movies = if episodes.len() < entries.len() {
             match self.watched_movies().await {
@@ -1319,10 +1561,13 @@ impl Trakt {
         self.post_history(Direction::Watched, &send).await
     }
 
-    async fn history_batch(
+    /// Adds or removes the entries in one call; adds leave out what the
+    /// watched list (read per `check`) already has.
+    pub(super) async fn send_history(
         &self,
         direction: Direction,
         entries: &[HistoryEntry],
+        check: ListCheck,
     ) -> Result<Outcome> {
         let mut unique: Vec<&HistoryEntry> = Vec::new();
         for entry in entries {
@@ -1331,7 +1576,7 @@ impl Trakt {
             }
         }
         let send = match direction {
-            Direction::Watched => self.leave_out_known(unique).await?,
+            Direction::Watched => self.leave_out_known(unique, check).await?,
             Direction::Unwatched => unique,
         };
         if send.is_empty() {
@@ -1419,7 +1664,8 @@ impl TrackingService for Trakt {
                     progress,
                 } => self.scrobble(item, *action, *progress).await,
                 Update::HistoryBatch { direction, entries } => {
-                    self.history_batch(*direction, entries).await
+                    self.send_history(*direction, entries, ListCheck::Fresh)
+                        .await
                 }
                 Update::Progress { .. } => Ok(Outcome::Unchanged),
             }
@@ -1793,6 +2039,103 @@ mod tests {
         assert_eq!(map.find(&ids(Some(6), None, None)), Some((1, 3)));
         assert_eq!(map.find(&ids(Some(5), None, None)), None);
         assert_eq!(episode_map_from_seasons(&json!({})), EpisodeMap::default());
+    }
+
+    #[test]
+    fn numbering_rechecks_only_stale_misses() {
+        // E1 has all ids; E2 only tmdb (Trakt adds tvdb/imdb late).
+        let map = episode_map_from_seasons(&json!([{"number":1,"episodes":[
+            {"season":1,"number":1,"ids":{"tvdb":11,"tmdb":21,"imdb":"tt31"}},
+            {"season":1,"number":2,"ids":{"tmdb":22}}]}]));
+        let hit = ids(Some(11), None, None);
+        let miss = ids(Some(12), None, None);
+        let minute = Some(Duration::from_secs(60));
+        let hours_7 = Some(Duration::from_secs(7 * 3600));
+        assert!(numbering_stale(&map, &[hit.clone(), miss.clone()], None));
+        assert!(!numbering_stale(&map, std::slice::from_ref(&hit), None));
+        assert!(!numbering_stale(&map, std::slice::from_ref(&miss), minute));
+        assert!(numbering_stale(&map, std::slice::from_ref(&miss), hours_7));
+        let tmdb_resolves = ids(Some(12), Some(22), None);
+        assert!(!numbering_stale(&map, &[tmdb_resolves], None));
+        assert!(!numbering_stale(&map, &[ids(None, None, None)], None));
+        assert!(!numbering_stale(&map, &[], None));
+    }
+
+    #[test]
+    fn numbering_check_follows_the_setting() {
+        let now = 1_700_000_000;
+        let ago = |secs: i64| Some(now - secs);
+        let hour = 3600;
+        let day = 24 * hour;
+        let due = |every, last| numbering_check_due(every, last, now);
+        assert!(!due(NumberingRefresh::Never, None));
+        assert!(!due(NumberingRefresh::Never, ago(365 * day)));
+        assert!(due(NumberingRefresh::EveryStart, ago(60)));
+        assert!(due(NumberingRefresh::Daily, None));
+        assert!(!due(NumberingRefresh::Daily, ago(hour)));
+        assert!(due(NumberingRefresh::Daily, ago(21 * hour)));
+        assert!(due(NumberingRefresh::Weekly, None));
+        assert!(!due(NumberingRefresh::Weekly, ago(3 * day)));
+        assert!(due(NumberingRefresh::Weekly, ago(7 * day)));
+        // The clock went back past the last check.
+        assert!(due(NumberingRefresh::Weekly, ago(-day)));
+    }
+
+    #[test]
+    fn calendar_path_looks_back_thirty_days() {
+        // 2024-03-01T12:00:00Z: 30 days back crosses the leap day.
+        assert_eq!(
+            calendar_path(1_709_294_400),
+            "calendars/my/shows/2024-01-31/31"
+        );
+    }
+
+    #[test]
+    fn stale_numbering_shows_lists_missing_ids_once() {
+        let numbering = |body: Value| Arc::new(episode_map_from_seasons(&body));
+        let saved = HashMap::from([
+            // Show 1's saved numbering predates E2's tvdb id.
+            (
+                1,
+                numbering(json!([{"number":1,"episodes":[
+                    {"season":1,"number":1,"ids":{"tvdb":11,"tmdb":21,"imdb":"tt31"}},
+                    {"season":1,"number":2,"ids":{"tmdb":22}}]}])),
+            ),
+            (
+                2,
+                numbering(json!([{"number":1,"episodes":[
+                    {"season":1,"number":1,"ids":{"tvdb":41,"tmdb":51,"imdb":"tt61"}}]}])),
+            ),
+            (4, numbering(json!([]))),
+            (5, numbering(json!([]))),
+        ]);
+        let entry =
+            |show: Value, ids: Value| json!({"show": {"ids": show}, "episode": {"ids": ids}});
+        let calendar = json!([
+            // show 1: E2 now has a tvdb id the saved map lacks
+            entry(
+                json!({"trakt": 1}),
+                json!({"trakt": 9, "tvdb": 12, "tmdb": 22})
+            ),
+            // show 2: every id is known
+            entry(
+                json!({"trakt": 2}),
+                json!({"trakt": 8, "tvdb": 41, "tmdb": 51, "imdb": "tt61"})
+            ),
+            // show 3: no saved numbering
+            entry(json!({"trakt": 3}), json!({"tvdb": 99})),
+            // show 4: only a trakt id
+            entry(json!({"trakt": 4}), json!({"trakt": 7})),
+            // show 5: two stale episodes
+            entry(json!({"trakt": 5}), json!({"imdb": "tt1"})),
+            entry(json!({"trakt": 5}), json!({"tmdb": 2})),
+            // no show id
+            entry(json!({"tvdb": 1}), json!({"tvdb": 100})),
+            json!({"episode": {"ids": {"tvdb": 101}}}),
+        ]);
+        assert_eq!(stale_numbering_shows(&calendar, &saved), vec![1, 5]);
+        assert!(stale_numbering_shows(&json!({"error": "x"}), &saved).is_empty());
+        assert!(stale_numbering_shows(&Value::Null, &saved).is_empty());
     }
 
     #[test]

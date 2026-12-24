@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use adw::prelude::*;
 use gtk::glib;
 
-use crate::config::{Settings, TrackingSettings};
+use crate::config::{NumberingRefresh, Settings, TrackingSettings};
 use crate::runtime::spawn_tokio_checked;
 use crate::tracking::tracker;
 use crate::tracking::{Account, LoginInput, ServiceId, oauth, trakt};
@@ -120,6 +120,27 @@ pub fn page(_parent: &gtk::Widget) -> adw::PreferencesPage {
         super::preferences::save(|s| s.tracking.trakt_sync_minutes = minutes);
     });
     trakt_group.add(&sync_minutes);
+    let numbering_refresh = adw::ComboRow::builder()
+        .title("Refresh episode numbering")
+        .subtitle("Looks for newly aired episodes at startup so their Trakt chips match.")
+        .model(&gtk::StringList::new(
+            &NumberingRefresh::ALL.map(NumberingRefresh::label),
+        ))
+        .selected(
+            NumberingRefresh::ALL
+                .iter()
+                .position(|&v| v == settings.tracking.trakt_numbering_refresh)
+                .unwrap_or(0) as u32,
+        )
+        .build();
+    numbering_refresh.connect_selected_notify(|row| {
+        let value = NumberingRefresh::ALL
+            .get(row.selected() as usize)
+            .copied()
+            .unwrap_or_default();
+        super::preferences::save(|s| s.tracking.trakt_numbering_refresh = value);
+    });
+    trakt_group.add(&numbering_refresh);
     if tracker::get().service(ServiceId::Trakt).is_logged_in()
         && !tracker::get().library_first_sync_done()
     {
@@ -184,7 +205,7 @@ fn refresh_row(row: &adw::ActionRow, suffix: &gtk::Box, id: ServiceId) {
         switch.connect_active_notify(move |switch| {
             let value = switch.is_active();
             super::preferences::save(|s| set_enabled(&mut s.tracking, id, value));
-            tracker::get().clear_cache();
+            tracker::services_changed();
         });
         let log_out = gtk::Button::builder()
             .label("Log Out")
@@ -314,7 +335,7 @@ fn log_out_of(id: ServiceId, row: &adw::ActionRow, suffix: &gtk::Box) {
         let result = spawn_tokio_checked(async move { tracker::get().service(id).logout().await })
             .await
             .and_then(|result| result);
-        tracker::get().clear_cache();
+        tracker::services_changed();
         let (Some(row), Some(suffix)) = (row.upgrade(), suffix.upgrade()) else {
             return;
         };
@@ -359,7 +380,7 @@ fn finish_login(
     row: &adw::ActionRow,
     suffix: &gtk::Box,
 ) {
-    tracker::get().clear_cache();
+    tracker::services_changed();
     match result {
         Ok(account) => toast(&format!("Logged in to {} as {}", id.label(), account.name)),
         Err(e) => toast(&format!("{} login failed: {e}", id.label())),
@@ -487,7 +508,14 @@ fn ask_trakt(anchor: &gtk::Button, row: &adw::ActionRow, suffix: &gtk::Box) {
         let open = super::action_row(&format!("Open {site}"), "suggested-action");
         open.connect_activated({
             let url = code.verification_url.clone();
-            move |_| oauth::open_browser(url.clone())
+            move |_| {
+                // Trakt's own text, but still only an https page gets opened.
+                if reqwest::Url::parse(&url).is_ok_and(|u| u.scheme() == "https") {
+                    oauth::open_browser(url.clone());
+                } else {
+                    tracing::warn!("not opening Trakt's verification address {url}");
+                }
+            }
         });
         let copy = super::action_row("Copy code", "suggested-action");
         copy.connect_activated({

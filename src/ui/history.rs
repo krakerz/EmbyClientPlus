@@ -30,7 +30,7 @@ pub fn page(ui: &Ui) -> adw::NavigationPage {
         .vexpand(true)
         .build();
     let header = adw::HeaderBar::new();
-    super::add_home_button(&header);
+    super::add_header_buttons(&header);
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&scrolled));

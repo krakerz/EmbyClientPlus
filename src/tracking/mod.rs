@@ -223,6 +223,22 @@ impl std::fmt::Display for LoggedOut {
 
 impl std::error::Error for LoggedOut {}
 
+/// A tracking service answered with an error status.
+#[derive(Debug)]
+pub struct HttpStatus {
+    pub service: ServiceId,
+    pub status: reqwest::StatusCode,
+    pub body: String,
+}
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}: {}", self.service.label(), self.status, self.body)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
 /// No connection (offline, DNS, timeout) or Trakt's rate limit: keep the update queued.
 pub fn is_network(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -231,6 +247,29 @@ pub fn is_network(error: &anyhow::Error) -> bool {
             .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_request())
             || cause.is::<trakt::RateLimited>()
     })
+}
+
+/// The HTTP status of the first error in the chain that carries one.
+pub fn http_status(error: &anyhow::Error) -> Option<u16> {
+    error.chain().find_map(|cause| {
+        if let Some(e) = cause.downcast_ref::<HttpStatus>() {
+            return Some(e.status.as_u16());
+        }
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+            .map(|s| s.as_u16())
+    })
+}
+
+fn transient_status(code: u16) -> bool {
+    matches!(code, 408 | 429 | 500..=599)
+}
+
+/// Worth retrying later without counting an attempt: no connection, a rate
+/// limit, a server error.
+pub fn is_transient(error: &anyhow::Error) -> bool {
+    is_network(error) || http_status(error).is_some_and(transient_status)
 }
 
 /// A list entry as the service has it now: its title and the user's own
@@ -284,5 +323,47 @@ pub trait TrackingService: Send + Sync {
     /// Trakt: the movies watched, from the session's copy when there is one.
     fn watched_movies(&self) -> BoxFuture<'_, Result<std::sync::Arc<trakt::WatchedMovies>>> {
         Box::pin(async { Ok(Default::default()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(code: u16) -> anyhow::Error {
+        HttpStatus {
+            service: ServiceId::Trakt,
+            status: reqwest::StatusCode::from_u16(code).unwrap(),
+            body: "x".to_string(),
+        }
+        .into()
+    }
+
+    #[test]
+    fn server_errors_are_transient() {
+        let error = status(503);
+        assert!(is_transient(&error));
+        assert_eq!(http_status(&error), Some(503));
+        assert!(is_transient(&status(429)));
+        assert!(is_transient(&status(408)));
+    }
+
+    #[test]
+    fn client_errors_are_not_transient() {
+        assert!(!is_transient(&status(400)));
+        assert!(!is_transient(&status(404)));
+        assert!(!is_transient(&LoggedOut(ServiceId::Trakt).into()));
+    }
+
+    #[test]
+    fn context_keeps_the_status() {
+        let error = status(503).context("outer");
+        assert!(is_transient(&error));
+        assert_eq!(http_status(&error), Some(503));
+    }
+
+    #[test]
+    fn display_matches_the_old_message() {
+        assert_eq!(status(503).to_string(), "Trakt 503 Service Unavailable: x");
     }
 }

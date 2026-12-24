@@ -256,8 +256,10 @@ impl PlaybackSession {
                 let options =
                     crate::remote::Options::from_settings(&Settings::load().unwrap_or_default());
                 let stream = spawn_tokio(async move {
-                    tokio::task::spawn_blocking(move || crate::remote::resolve(&path, &options))
-                        .await?
+                    tokio::task::spawn_blocking(move || {
+                        crate::remote::resolve_link(&path, &options)
+                    })
+                    .await?
                 })
                 .await?;
                 external_audio = stream.audio;

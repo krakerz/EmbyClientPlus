@@ -4,8 +4,9 @@
 
 use std::borrow::Cow;
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -26,9 +27,10 @@ pub fn init() -> Option<PathBuf> {
     let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let file = open_log_file();
     let file_layer = file.as_ref().ok().map(|(file, _)| {
+        let writer = RedactingMakeWriter::new(file.try_clone().expect("log file handle"));
         tracing_subscriber::fmt::layer()
             .with_ansi(false)
-            .with_writer(Mutex::new(file.try_clone().expect("log file handle")))
+            .with_writer(writer)
             .with_filter(filter())
     });
     tracing_subscriber::registry()
@@ -99,14 +101,121 @@ pub fn log_dir() -> Option<PathBuf> {
     config_dir().ok().map(|dir| dir.join("logs"))
 }
 
+/// Buffers writes until a newline or flush so secrets split across `write`
+/// calls are still redacted before reaching the log file.
+struct RedactingWriter<W: Write> {
+    inner: W,
+    pending: Vec<u8>,
+}
+
+impl<W: Write> RedactingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            pending: Vec::new(),
+        }
+    }
+
+    fn write_redacted(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let text = String::from_utf8_lossy(bytes);
+        let redacted = redact(&text);
+        self.inner.write_all(redacted.as_bytes())
+    }
+}
+
+impl<W: Write> Write for RedactingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.pending.extend_from_slice(buf);
+        if let Some(pos) = self.pending.iter().rposition(|&b| b == b'\n') {
+            let lines: Vec<u8> = self.pending.drain(..=pos).collect();
+            self.write_redacted(&lines)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.pending.is_empty() {
+            let rest = std::mem::take(&mut self.pending);
+            self.write_redacted(&rest)?;
+        }
+        self.inner.flush()
+    }
+}
+
+impl<W: Write> Drop for RedactingWriter<W> {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+struct RedactingMakeWriter<W: Write>(Arc<Mutex<RedactingWriter<W>>>);
+
+impl<W: Write> RedactingMakeWriter<W> {
+    fn new(inner: W) -> Self {
+        Self(Arc::new(Mutex::new(RedactingWriter::new(inner))))
+    }
+}
+
+impl<W: Write> Clone for RedactingMakeWriter<W> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+struct RedactingGuard<'a, W: Write>(std::sync::MutexGuard<'a, RedactingWriter<W>>);
+
+impl<W: Write> Write for RedactingGuard<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl<'a, W: Write + 'a> tracing_subscriber::fmt::MakeWriter<'a> for RedactingMakeWriter<W> {
+    type Writer = RedactingGuard<'a, W>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RedactingGuard(self.0.lock().expect("log writer lock poisoned"))
+    }
+}
+
 fn open_log_file() -> Result<(File, PathBuf)> {
     let dir = log_dir().context("no config directory")?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    open_log_file_in(&dir)
+}
+
+fn open_log_file_in(dir: &Path) -> Result<(File, PathBuf)> {
+    std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("failed to set mode 0700 on {}", dir.display()))?;
+    }
     let path = dir.join(format!("{PREFIX}{}{SUFFIX}", timestamp(SystemTime::now())));
     let file =
-        File::create(&path).with_context(|| format!("failed to create {}", path.display()))?;
-    prune(&dir, KEEP_LOGS);
+        create_log_file(&path).with_context(|| format!("failed to create {}", path.display()))?;
+    prune(dir, KEEP_LOGS);
     Ok((file, path))
+}
+
+#[cfg(unix)]
+fn create_log_file(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_log_file(path: &Path) -> std::io::Result<File> {
+    File::create(path)
 }
 
 /// Deletes all but the newest `keep` log files. Names sort by time.
@@ -210,5 +319,61 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("buf lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn redacting_writer_handles_split_writes_and_tracing_events() {
+        let buf = SharedBuf::default();
+        let make = RedactingMakeWriter::new(buf.clone());
+        {
+            use tracing_subscriber::fmt::MakeWriter;
+            let mut w = make.make_writer();
+            w.write_all(b"GET http://h/?api_").unwrap();
+            w.write_all(b"key=topsecret&x=1\n").unwrap();
+        }
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text, "GET http://h/?api_key=***&x=1\n");
+
+        let buf = SharedBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(RedactingMakeWriter::new(buf.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("streaming http://h:8096/v?api_key=secret42&static=true");
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(!text.contains("secret42"), "leaked secret: {text}");
+        assert!(text.contains("api_key=***"), "missing mask: {text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_dir_and_file_modes_are_restricted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("embyclientplus-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (_file, path) = open_log_file_in(&dir).unwrap();
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
     }
 }

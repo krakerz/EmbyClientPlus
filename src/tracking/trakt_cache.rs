@@ -24,6 +24,7 @@ pub(super) struct Snapshot<'a, E> {
     pub shows: Option<&'a Value>,
     pub show_ids: &'a HashMap<String, Option<u64>>,
     pub numbering: HashMap<u64, &'a E>,
+    pub numbering_checked: Option<i64>,
 }
 
 /// The persisted data. `E` is the per-show episode numbering.
@@ -45,6 +46,10 @@ pub(super) struct Disk<E> {
     /// Trakt show id → numbering.
     #[serde(default)]
     pub numbering: HashMap<u64, E>,
+    /// Unix seconds of the last successful calendar check for newly aired
+    /// episodes (see `Trakt::refresh_airing_numbering`).
+    #[serde(default)]
+    pub numbering_checked: Option<i64>,
 }
 
 impl<E> Default for Disk<E> {
@@ -55,6 +60,7 @@ impl<E> Default for Disk<E> {
             shows: None,
             show_ids: HashMap::new(),
             numbering: HashMap::new(),
+            numbering_checked: None,
         }
     }
 }
@@ -157,6 +163,7 @@ mod tests {
                 ("tvdb:2".to_string(), None),
             ]),
             numbering: HashMap::from([(5, vec![1, 2])]),
+            numbering_checked: Some(1_700_000_000),
         };
         let snapshot = Snapshot {
             shows_format: SHOWS_FORMAT,
@@ -164,6 +171,7 @@ mod tests {
             shows: disk.shows.as_ref(),
             show_ids: &disk.show_ids,
             numbering: disk.numbering.iter().map(|(k, v)| (*k, v)).collect(),
+            numbering_checked: disk.numbering_checked,
         };
         save(&path, &snapshot).unwrap();
         let back: Disk<Vec<u32>> = load(&path);
@@ -171,6 +179,7 @@ mod tests {
         assert_eq!(back.shows, disk.shows);
         assert_eq!(back.show_ids, disk.show_ids);
         assert_eq!(back.numbering, disk.numbering);
+        assert_eq!(back.numbering_checked, disk.numbering_checked);
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
@@ -189,6 +198,7 @@ mod tests {
         assert!(back.shows.is_none() && back.activity.is_none());
         assert_eq!(back.show_ids.get("tvdb:1"), Some(&Some(5)));
         assert_eq!(back.numbering.get(&5), Some(&vec![1, 2]));
+        assert_eq!(back.numbering_checked, None);
 
         let current = json!({
             "shows_format": SHOWS_FORMAT,

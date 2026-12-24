@@ -37,6 +37,7 @@ struct SeriesView {
     /// Where the cursor was when a reload started; it goes back there once
     /// the episodes are rebuilt.
     reload_mark: RefCell<Option<super::gamepad::CursorMark>>,
+    series_id: String,
 }
 
 type SeasonChanged = Box<dyn Fn(usize)>;
@@ -220,6 +221,7 @@ pub fn page(ui: &Ui, series: &BaseItem) -> adw::NavigationPage {
         season_items: RefCell::new(Vec::new()),
         opened: RefCell::new(None),
         reload_mark: RefCell::new(None),
+        series_id: series.id.clone(),
     });
 
     let weak = ui.downgrade();
@@ -307,33 +309,6 @@ fn load(ui: &Ui, view: &Rc<SeriesView>, series_id: &str) {
             }
         };
 
-        view.hero.show(&ui, &series, None);
-        view.series_overview.replace(
-            series
-                .overview
-                .as_deref()
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
-        );
-        clear(&view.hero.buttons);
-        if let Some(episode) = next_to_watch(&all) {
-            let play = play_next_button(&ui, episode);
-            view.hero.buttons.append(&play);
-            add_subtitle_picker(&ui, &play, &episode.id);
-        }
-        for toggle in super::hero::item_toggles(&ui, &series) {
-            view.hero.buttons.append(&toggle);
-        }
-        view.hero
-            .buttons
-            .append(&download_button(&ui, &view, &series));
-        view.hero
-            .buttons
-            .append(&settings_button(&ui, &view, &series));
-        super::hero::show_related(&ui, &view.related, &series);
-        show_tracking(&view, &series_id);
-
         // Keep the user's current season across reloads; otherwise open
         // where the series continues (see `opening_season`).
         let previous = view
@@ -354,15 +329,59 @@ fn load(ui: &Ui, view: &Rc<SeriesView>, series_id: &str) {
                 }
                 selected
             });
-        view.season_items.replace(seasons.clone());
-        view.seasons.set_items(&ui, &seasons, selected);
-        view.seasons.root.set_visible(seasons.len() > 1);
-        match seasons.get(selected) {
-            Some(season) => {
-                show_season_details(&view, season);
-                load_episodes(&ui, &view, &series_id, &season.id);
+        // The episodes fetch starts now; only the page rebuild waits for the
+        // slide. The settle queue keeps order, so "series.apply" runs before
+        // "series.episodes".
+        if let Some(season) = seasons.get(selected) {
+            load_episodes(&ui, &view, &series_id, &season.id);
+        }
+        let page = view
+            .episodes
+            .ancestor(adw::NavigationPage::static_type())
+            .and_downcast::<adw::NavigationPage>();
+        let weak = ui.downgrade();
+        let apply = move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let _probe = super::frame_probe::note("series.apply");
+            view.hero.show(&ui, &series, None);
+            view.series_overview.replace(
+                series
+                    .overview
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+            );
+            clear(&view.hero.buttons);
+            if let Some(episode) = next_to_watch(&all) {
+                let play = play_next_button(&ui, episode);
+                view.hero.buttons.append(&play);
+                add_subtitle_picker(&ui, &play, &episode.id);
             }
-            None => clear_list(&view.episodes),
+            for toggle in super::hero::item_toggles(&ui, &series) {
+                view.hero.buttons.append(&toggle);
+            }
+            view.hero
+                .buttons
+                .append(&download_button(&ui, &view, &series));
+            view.hero.buttons.append(&sync_button(&ui, &view, &series));
+            view.hero.buttons.append(&settings_button(&series));
+            super::hero::show_related(&ui, &view.related, &series);
+            show_tracking(&view, &series_id);
+
+            view.season_items.replace(seasons.clone());
+            view.seasons.set_items(&ui, &seasons, selected);
+            view.seasons.root.set_visible(seasons.len() > 1);
+            match seasons.get(selected) {
+                Some(season) => show_season_details(&view, season),
+                None => clear_list(&view.episodes),
+            }
+        };
+        match page {
+            Some(page) => super::when_settled(&page, "series.apply", apply),
+            None => apply(),
         }
     });
 }
@@ -383,6 +402,10 @@ fn show_tracking(view: &Rc<SeriesView>, series_id: &str) {
         let Some(label) = label.upgrade() else {
             return;
         };
+        // A tracking switch flipped meanwhile: the newer check shows instead.
+        if tracker.active() != active {
+            return;
+        }
         match result {
             Ok(resolved) => {
                 let line = crate::tracking::tracker::status_line(&resolved, &active);
@@ -472,45 +495,96 @@ fn load_episodes(ui: &Ui, view: &Rc<SeriesView>, series_id: &str, season_id: &st
         let result =
             spawn_tokio(async move { client.episodes(&fetch_series, &season_id, &user_id).await })
                 .await;
-        // The user may have switched seasons while this was loading.
-        let current = view
-            .season_items
-            .borrow()
-            .get(view.seasons.selected())
-            .map(|season| season.id.clone());
-        if current.as_deref() != Some(wanted.as_str()) {
-            return;
-        }
-        clear_list(&view.episodes);
-        match result {
-            Ok(episodes) => {
-                let mut markers = Vec::new();
-                for (index, episode) in episodes.iter().enumerate() {
-                    let (row, chips) = episode_row(&ui, episode);
-                    markers.push((episode.clone(), chips));
-                    let (opened, season) = (Rc::downgrade(&view), wanted.clone());
-                    row.connect_activated(move |_| {
-                        if let Some(view) = opened.upgrade() {
-                            view.opened.replace(Some((season.clone(), index)));
-                        }
-                    });
-                    view.episodes.append(&row);
+        let episodes = match result {
+            Ok(episodes) => episodes,
+            Err(e) => {
+                // Left for another season meanwhile: keep its list. No season
+                // yet (first load, page not built) still reports.
+                let current = view
+                    .season_items
+                    .borrow()
+                    .get(view.seasons.selected())
+                    .map(|season| season.id.clone());
+                if current.is_none_or(|id| id == wanted) {
+                    clear_list(&view.episodes);
+                    ui.report_error("Could not load episodes", &e);
                 }
-                let name = episodes.first().and_then(|e| e.series_name.clone());
-                super::sync_markers::show_on_rows(series_id, name.unwrap_or_default(), markers);
-                match view.reload_mark.take() {
-                    Some(mark) => {
-                        mark.restore();
-                    }
-                    None => focus_episode(&view, &wanted),
-                }
+                return;
             }
-            Err(e) => ui.report_error("Could not load episodes", &e),
+        };
+        let page = view
+            .episodes
+            .ancestor(adw::NavigationPage::static_type())
+            .and_downcast::<adw::NavigationPage>();
+        // The rows wait for the slide: building them mid-slide drops frames.
+        let weak = ui.downgrade();
+        let apply = move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            // The user may have switched seasons while this was loading.
+            // Checked only here: on a first load the seasons are filled in by
+            // "series.apply", which always runs before this job.
+            let current = view
+                .season_items
+                .borrow()
+                .get(view.seasons.selected())
+                .map(|season| season.id.clone());
+            if current.as_deref() != Some(wanted.as_str()) {
+                return;
+            }
+            let _probe = super::frame_probe::note("series.episodes");
+            show_episodes(&ui, &view, &wanted, &episodes);
+            match view.reload_mark.take() {
+                Some(mark) => {
+                    mark.restore();
+                }
+                None => focus_episode(&view, &wanted),
+            }
+        };
+        match page {
+            Some(page) => super::when_settled(&page, "series.episodes", apply),
+            None => apply(),
         }
     });
 }
 
+/// Rebuilds the episode rows for `season_id`. Leaves the cursor to the
+/// caller.
+fn show_episodes(ui: &Ui, view: &Rc<SeriesView>, season_id: &str, episodes: &[BaseItem]) {
+    clear_list(&view.episodes);
+    let mut markers = Vec::new();
+    for (index, episode) in episodes.iter().enumerate() {
+        let (row, chips) = episode_row(ui, episode);
+        markers.push((episode.clone(), chips));
+        let (opened, season) = (Rc::downgrade(view), season_id.to_owned());
+        row.connect_activated(move |_| {
+            if let Some(view) = opened.upgrade() {
+                view.opened.replace(Some((season.clone(), index)));
+            }
+        });
+        view.episodes.append(&row);
+    }
+    let name = episodes.first().and_then(|e| e.series_name.clone());
+    super::sync_markers::show_on_rows(view.series_id.clone(), name.unwrap_or_default(), markers);
+}
+
+/// Puts an action row's text at its top. The row centres it, so the titles in
+/// a list would sit higher or lower with the length of their summaries.
+fn top_align_text(row: &adw::ActionRow) {
+    // No accessor, but `box.title` is one of the row's documented CSS nodes.
+    let mut part = row.child().and_then(|header| header.first_child());
+    while let Some(widget) = part {
+        if widget.is::<gtk::Box>() && widget.has_css_class("title") {
+            widget.set_valign(gtk::Align::Start);
+            return;
+        }
+        part = widget.next_sibling();
+    }
+}
+
 /// The row, and its handle for the sync chips (left of the trailing icons).
+/// The overview follows the details line.
 fn episode_row(ui: &Ui, episode: &BaseItem) -> (adw::ActionRow, Rc<super::sync_markers::RowChips>) {
     let row = adw::ActionRow::builder()
         .title(glib::markup_escape_text(&episode.episode_label()))
@@ -534,7 +608,21 @@ fn episode_row(ui: &Ui, episode: &BaseItem) -> (adw::ActionRow, Rc<super::sync_m
     if let Some(added) = episode.date_created.as_deref().and_then(super::format_date) {
         details.push(format!("Added {added}"));
     }
-    row.set_subtitle(&glib::markup_escape_text(&details.join(" · ")));
+    let mut subtitle = glib::markup_escape_text(&details.join(" · ")).to_string();
+    if let Some(summary) = episode
+        .overview
+        .as_deref()
+        .and_then(super::card::summary_markup)
+    {
+        if !subtitle.is_empty() {
+            subtitle.push('\n');
+        }
+        subtitle.push_str(&summary);
+        // Counted per paragraph, so the details line doesn't use one up.
+        row.set_subtitle_lines(3);
+    }
+    row.set_subtitle(&subtitle);
+    top_align_text(&row);
 
     let thumb = gtk::Picture::builder()
         .content_fit(gtk::ContentFit::Cover)
@@ -723,42 +811,33 @@ fn download_button(ui: &Ui, view: &Rc<SeriesView>, series: &BaseItem) -> gtk::Me
     button
 }
 
-/// Per-series settings menu, next to the download one.
-fn settings_button(ui: &Ui, view: &Rc<SeriesView>, series: &BaseItem) -> gtk::MenuButton {
-    let menu = gtk::gio::Menu::new();
-    menu.append(Some("Intros…"), Some("series-settings.intros"));
-    menu.append(
-        Some("Sync tracking from online"),
-        Some("series-settings.sync-tracking"),
-    );
-    let button = gtk::MenuButton::builder()
-        .icon_name(crate::ui::icons::SETTINGS)
-        .tooltip_text("Series settings")
-        .menu_model(&menu)
+/// Refreshes this series' tracking from online (Trakt progress and episode
+/// numbering, the local library table); hidden while no service is on.
+fn sync_button(ui: &Ui, view: &Rc<SeriesView>, series: &BaseItem) -> gtk::Button {
+    let button = gtk::Button::builder()
+        .icon_name(crate::ui::icons::SYNC)
+        .tooltip_text("Sync tracking from online")
         .valign(gtk::Align::Center)
         .css_classes(["circular"])
+        .visible(!crate::tracking::tracker::get().active().is_empty())
         .build();
-    let group = gtk::gio::SimpleActionGroup::new();
-    let intros = gtk::gio::SimpleAction::new("intros", None);
-    let (target, anchor) = (series.clone(), button.downgrade());
-    intros.connect_activate(move |_, _| {
-        if let Some(anchor) = anchor.upgrade() {
-            intros_dialog(&target, &anchor);
+    // One sync at a time; a spinner shows it running.
+    let busy = Rc::new(Cell::new(false));
+    let (weak, shown, series_id) = (ui.downgrade(), Rc::downgrade(view), series.id.clone());
+    button.connect_clicked(move |button| {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        if busy.replace(true) {
+            return;
         }
-    });
-    group.add_action(&intros);
-
-    let sync_tracking = gtk::gio::SimpleAction::new("sync-tracking", None);
-    let ui_sync = ui.clone();
-    let view_sync = Rc::downgrade(view);
-    let series_id = series.id.clone();
-    let action_ref = sync_tracking.clone();
-    sync_tracking.connect_activate(move |_, _| {
-        action_ref.set_enabled(false);
-        let ui = ui_sync.clone();
-        let view = view_sync.clone();
-        let series_id = series_id.clone();
-        let action = action_ref.clone();
+        button.set_child(Some(&adw::Spinner::new()));
+        let (anchor, busy, view, series_id) = (
+            button.downgrade(),
+            busy.clone(),
+            shown.clone(),
+            series_id.clone(),
+        );
         glib::spawn_future_local(async move {
             let id = series_id.clone();
             let result =
@@ -766,7 +845,10 @@ fn settings_button(ui: &Ui, view: &Rc<SeriesView>, series: &BaseItem) -> gtk::Me
                     async move { crate::tracking::tracker::get().sync_series_now(id).await },
                 )
                 .await;
-            action.set_enabled(true);
+            busy.set(false);
+            if let Some(button) = anchor.upgrade() {
+                button.set_icon_name(crate::ui::icons::SYNC);
+            }
             match result {
                 Ok(summary) => {
                     ui.toast(&summary);
@@ -786,8 +868,47 @@ fn settings_button(ui: &Ui, view: &Rc<SeriesView>, series: &BaseItem) -> gtk::Me
             }
         });
     });
-    group.add_action(&sync_tracking);
+    // Preferences opens over this page too (Start, Ctrl+,): follow its
+    // tracking switches and logins.
+    crate::tracking::tracker::on_services_changed({
+        let (anchor, shown, series_id) =
+            (button.downgrade(), Rc::downgrade(view), series.id.clone());
+        move || {
+            // Gone once a reload replaced the button or the page closed.
+            let (Some(button), Some(view)) = (
+                anchor.upgrade().filter(|button| button.root().is_some()),
+                shown.upgrade(),
+            ) else {
+                return false;
+            };
+            button.set_visible(!crate::tracking::tracker::get().active().is_empty());
+            show_tracking(&view, &series_id);
+            true
+        }
+    });
+    button
+}
 
+/// Per-series settings menu, last in the hero's buttons.
+fn settings_button(series: &BaseItem) -> gtk::MenuButton {
+    let menu = gtk::gio::Menu::new();
+    menu.append(Some("Intros…"), Some("series-settings.intros"));
+    let button = gtk::MenuButton::builder()
+        .icon_name(crate::ui::icons::SERIES_SETTINGS)
+        .tooltip_text("Series settings")
+        .menu_model(&menu)
+        .valign(gtk::Align::Center)
+        .css_classes(["circular"])
+        .build();
+    let group = gtk::gio::SimpleActionGroup::new();
+    let intros = gtk::gio::SimpleAction::new("intros", None);
+    let (target, anchor) = (series.clone(), button.downgrade());
+    intros.connect_activate(move |_, _| {
+        if let Some(anchor) = anchor.upgrade() {
+            intros_dialog(&target, &anchor);
+        }
+    });
+    group.add_action(&intros);
     button.insert_action_group("series-settings", Some(&group));
     button
 }

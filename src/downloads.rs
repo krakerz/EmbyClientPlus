@@ -242,36 +242,151 @@ fn same_server(held: Option<&str>, current: Option<&str>) -> bool {
     }
 }
 
-/// The downloaded items' ids with the servers they came from, rescanned at
-/// most every few seconds (and after each download or delete), so lists can
-/// badge every card cheaply.
+/// The downloaded items' ids with the servers they came from, so lists can
+/// badge every card cheaply. Served as is (no file I/O on the main thread,
+/// which would stutter a page slide) and rescanned on a worker thread at most
+/// every few seconds and after each download or delete; those patch it at
+/// once.
 type IdMap = HashMap<String, Vec<Option<String>>>;
-static IDS: Mutex<Option<(Instant, Arc<IdMap>)>> = Mutex::new(None);
+
+struct IdCache {
+    map: Option<Arc<IdMap>>,
+    scanned_at: Option<Instant>,
+    scanning: bool,
+    /// Patched since the last scan began: scan (again) to catch up.
+    stale: bool,
+}
+
+static IDS: Mutex<IdCache> = Mutex::new(IdCache {
+    map: None,
+    scanned_at: None,
+    scanning: false,
+    stale: false,
+});
 const IDS_FRESH_FOR: Duration = Duration::from_secs(5);
+
+fn scan_ids() -> IdMap {
+    let mut map = IdMap::new();
+    for d in list() {
+        map.entry(d.item.id).or_default().push(d.item.server_id);
+    }
+    map
+}
+
+fn needs_rescan(cache: &IdCache, now: Instant) -> bool {
+    !cache.scanning
+        && (cache.stale
+            || cache
+                .scanned_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= IDS_FRESH_FOR))
+}
+
+/// Rescans the downloads for [`is_downloaded`] on a worker thread, unless a
+/// scan is already running.
+pub fn refresh_ids_in_background() {
+    {
+        let mut cache = IDS.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.scanning {
+            return;
+        }
+        cache.scanning = true;
+        cache.stale = false;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("download-ids".into())
+        .spawn(|| {
+            loop {
+                let map = scan_ids();
+                let mut cache = IDS.lock().unwrap_or_else(|e| e.into_inner());
+                // A download finished or was deleted mid-scan: the scan may
+                // have missed it, and the patched map is right meanwhile.
+                if cache.stale {
+                    cache.stale = false;
+                    continue;
+                }
+                cache.map = Some(Arc::new(map));
+                cache.scanned_at = Some(Instant::now());
+                cache.scanning = false;
+                break;
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("couldn't start the download scan: {e}");
+        IDS.lock().unwrap_or_else(|e| e.into_inner()).scanning = false;
+    }
+}
 
 /// Whether the item `item_id` of server `server_id` is downloaded.
 pub fn is_downloaded(server_id: Option<&str>, item_id: &str) -> bool {
-    let ids = {
-        let mut cached = IDS.lock().unwrap_or_else(|e| e.into_inner());
-        match cached.as_ref() {
-            Some((at, ids)) if at.elapsed() < IDS_FRESH_FOR => ids.clone(),
-            _ => {
-                let mut map = IdMap::new();
-                for d in list() {
-                    map.entry(d.item.id).or_default().push(d.item.server_id);
-                }
-                let ids = Arc::new(map);
-                *cached = Some((Instant::now(), ids.clone()));
-                ids
+    let (ids, rescan) = {
+        let cache = IDS.lock().unwrap_or_else(|e| e.into_inner());
+        (cache.map.clone(), needs_rescan(&cache, Instant::now()))
+    };
+    let ids = match ids {
+        Some(ids) => {
+            if rescan {
+                refresh_ids_in_background();
             }
+            ids
+        }
+        // Before the login scan is done (the first Home, with no slide to
+        // stutter): scan now, so the first cards have their badges.
+        None => {
+            let ids = Arc::new(scan_ids());
+            let mut cache = IDS.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.map.is_none() {
+                cache.map = Some(ids.clone());
+                cache.scanned_at = Some(Instant::now());
+            }
+            ids
         }
     };
     ids.get(item_id)
         .is_some_and(|held| held.iter().any(|h| same_server(h.as_deref(), server_id)))
 }
 
-fn forget_ids() {
-    IDS.lock().unwrap_or_else(|e| e.into_inner()).take();
+/// `map` with one more download of `id` from `server`.
+fn added(map: &IdMap, id: &str, server: Option<&str>) -> IdMap {
+    let mut map = map.clone();
+    map.entry(id.to_string())
+        .or_default()
+        .push(server.map(str::to_string));
+    map
+}
+
+/// `map` with one download of `id` from `server` fewer.
+fn removed(map: &IdMap, id: &str, server: Option<&str>) -> IdMap {
+    let mut map = map.clone();
+    if let Some(held) = map.get_mut(id) {
+        if let Some(at) = held.iter().position(|h| h.as_deref() == server) {
+            held.remove(at);
+        }
+        if held.is_empty() {
+            map.remove(id);
+        }
+    }
+    map
+}
+
+/// Patches the badge map for a finished download, then rescans.
+fn note_added(item: &BaseItem) {
+    patch_ids(|map| added(map, &item.id, item.server_id.as_deref()));
+}
+
+/// Patches the badge map for a deleted download, then rescans.
+fn note_removed(item: &BaseItem) {
+    patch_ids(|map| removed(map, &item.id, item.server_id.as_deref()));
+}
+
+fn patch_ids(patch: impl FnOnce(&IdMap) -> IdMap) {
+    {
+        let mut cache = IDS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = &cache.map {
+            cache.map = Some(Arc::new(patch(map)));
+        }
+        cache.stale = true;
+    }
+    refresh_ids_in_background();
 }
 
 /// The download of the item `item_id` of server `server_id`, if there is one.
@@ -340,6 +455,51 @@ fn clean(text: &str) -> String {
     name
 }
 
+/// An item or server id fit for a file name. Emby ids are digits, hex or
+/// GUIDs, which pass unchanged; anything else (`../`) from a rogue server
+/// can't steer the path.
+fn file_id(id: &str) -> String {
+    let id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    if id.is_empty() { "_".to_string() } else { id }
+}
+
+/// The file extension for a download in its original form, from the
+/// server's container name (or its file's). Server text, so anything but a
+/// short alphanumeric word falls back to `mkv`: `mkv/../../x` must not
+/// become part of the path.
+fn source_extension(source: &serde_json::Value) -> String {
+    source["Container"]
+        .as_str()
+        .and_then(|c| c.split(',').next())
+        .or_else(|| {
+            source["Path"]
+                .as_str()
+                .and_then(|p| Path::new(p).extension()?.to_str())
+        })
+        .filter(|ext| {
+            (1..=8).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .map_or_else(|| "mkv".to_string(), str::to_ascii_lowercase)
+}
+
+/// Refuses a download path that would leave the downloads folder: the last
+/// guard in case server text ever slips past the name cleaning.
+fn ensure_inside(root: &Path, path: &Path) -> Result<()> {
+    let inside = path.strip_prefix(root).is_ok_and(|rest| {
+        rest.components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    });
+    anyhow::ensure!(
+        inside,
+        "refusing to write {} outside the downloads folder",
+        path.display()
+    );
+    Ok(())
+}
+
 /// Where `item` goes under the downloads folder, without its extension:
 /// `Series/Season 1/S01E04 - Name`, or `Name (Year)` for anything else.
 fn relative_path(item: &BaseItem) -> PathBuf {
@@ -392,9 +552,9 @@ fn claim(file: PathBuf, server_id: Option<&str>, item_id: &str) -> PathBuf {
         };
         file.with_file_name(name)
     };
-    let mut candidates = vec![file.clone(), tagged(item_id)];
+    let mut candidates = vec![file.clone(), tagged(&file_id(item_id))];
     if let Some(server) = server_id {
-        candidates.push(tagged(&format!("{server}-{item_id}")));
+        candidates.push(tagged(&partial_key(Some(server), item_id)));
     }
     let last = candidates.len() - 1;
     candidates
@@ -467,9 +627,10 @@ fn free_space_at(path: &Path) -> Option<u64> {
 /// What names an item's partial file: its id, behind its server's when
 /// known (item ids repeat across servers).
 fn partial_key(server_id: Option<&str>, item_id: &str) -> String {
+    let item_id = file_id(item_id);
     match server_id {
-        Some(server) => format!("{server}-{item_id}"),
-        None => item_id.to_string(),
+        Some(server) => format!("{}-{item_id}", file_id(server)),
+        None => item_id,
     }
 }
 
@@ -550,24 +711,17 @@ pub async fn fetch(
     let extension = if transcode.is_some() {
         "mkv".to_string()
     } else {
-        source["Container"]
-            .as_str()
-            .and_then(|c| c.split(',').next())
-            .or_else(|| {
-                source["Path"]
-                    .as_str()
-                    .and_then(|p| Path::new(p).extension()?.to_str())
-            })
-            .unwrap_or("mkv")
-            .to_string()
+        source_extension(source)
     };
     let source_id = source["Id"].as_str().unwrap_or(&item.id).to_string();
 
-    let base = folder().join(relative_path(&item));
+    let root = folder();
+    let base = root.join(relative_path(&item));
     let file = base.with_file_name(format!(
         "{}.{extension}",
         base.file_name().unwrap_or_default().to_string_lossy()
     ));
+    ensure_inside(&root, &file)?;
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("couldn't create {}", parent.display()))?;
@@ -579,6 +733,7 @@ pub async fn fetch(
         .into_iter()
         .next()
         .unwrap_or_else(|| partial_path(&file, &key));
+    ensure_inside(&root, &partial)?;
     if transcode.is_some() {
         let _ = std::fs::remove_file(&partial);
     }
@@ -655,6 +810,7 @@ pub async fn fetch(
     // Decided now, not at the start: another download may have taken the
     // name meanwhile.
     let file = claim(file, server_id.as_deref(), &item.id);
+    ensure_inside(&root, &file)?;
     std::fs::rename(&partial, &file)
         .with_context(|| format!("couldn't finish {}", file.display()))?;
     let raw = if transcode.is_some() {
@@ -664,7 +820,7 @@ pub async fn fetch(
     };
     crate::config::write_atomic(&meta_path(&file), raw.as_bytes())
         .with_context(|| format!("couldn't write the metadata for {}", file.display()))?;
-    forget_ids();
+    note_added(&item);
     save_subtitles(
         &client,
         &item.id,
@@ -901,7 +1057,7 @@ pub fn delete(download: &Download) -> Result<()> {
     std::fs::remove_file(&download.file)
         .with_context(|| format!("couldn't delete {}", download.file.display()))?;
     let _ = std::fs::remove_file(meta_path(&download.file));
-    forget_ids();
+    note_removed(&download.item);
     let _ = std::fs::remove_file(image_path(&download.file));
     for subtitle in subtitles {
         let _ = std::fs::remove_file(subtitle);
@@ -1094,6 +1250,45 @@ mod tests {
     }
 
     #[test]
+    fn server_containers_cannot_steer_the_path() {
+        let ext =
+            |container: &str| source_extension(&serde_json::json!({ "Container": container }));
+        for normal in ["mkv", "mp4", "avi", "ts", "m2ts", "webm"] {
+            assert_eq!(ext(normal), normal);
+        }
+        assert_eq!(ext("MKV"), "mkv");
+        assert_eq!(ext("mp4,m4v"), "mp4");
+        assert_eq!(ext("mkv/../../x"), "mkv");
+        assert_eq!(ext("mkv\\..\\x"), "mkv");
+        assert_eq!(ext(""), "mkv");
+        assert_eq!(ext("abcdefghijklmnopqrst"), "mkv");
+        assert_eq!(
+            source_extension(&serde_json::json!({ "Path": "D:\\Films\\Film.MP4" })),
+            "mp4"
+        );
+
+        let root = PathBuf::from("downloads");
+        let file = root.join(format!("Film (2020).{}", ext("mkv/../../x")));
+        assert!(ensure_inside(&root, &file).is_ok());
+        assert!(ensure_inside(&root, &root.join("Film (2020).mkv/../../x")).is_err());
+        assert!(ensure_inside(&root, &root.join("Show/../../x.mkv")).is_err());
+        assert!(ensure_inside(&root, Path::new("elsewhere/x.mkv")).is_err());
+    }
+
+    #[test]
+    fn traversal_ids_are_neutralised() {
+        assert_eq!(file_id("12345"), "12345");
+        assert_eq!(file_id("a1b2-c3d4"), "a1b2-c3d4");
+        assert_eq!(file_id("../../x"), "x");
+        assert_eq!(file_id("..\\.."), "_");
+        assert_eq!(partial_key(Some("../a"), "1/../2"), "a-12");
+        let file = PathBuf::from("downloads/Film.mkv");
+        let partial = partial_path(&file, &partial_key(Some("../.."), "../../x"));
+        assert_eq!(partial, PathBuf::from("downloads/Film.mkv._-x.part"));
+        assert!(ensure_inside(Path::new("downloads"), &partial).is_ok());
+    }
+
+    #[test]
     fn partial_files_carry_the_item_id() {
         let file = PathBuf::from("/x/Show/Season 1/S01E01 - Pilot.mkv");
         assert_eq!(
@@ -1201,5 +1396,50 @@ mod tests {
         assert_eq!(found[0].item.id, "42");
         assert_eq!(found[0].size(), 5);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn cache(scanned_at: Option<Instant>, scanning: bool, stale: bool) -> IdCache {
+        IdCache {
+            map: Some(Arc::new(IdMap::new())),
+            scanned_at,
+            scanning,
+            stale,
+        }
+    }
+
+    #[test]
+    fn ids_rescan_when_old_or_patched_but_never_twice() {
+        let now = Instant::now();
+        let old = now.checked_sub(IDS_FRESH_FOR).expect("clock has run 5 s");
+        assert!(
+            needs_rescan(&cache(None, false, false), now),
+            "never scanned"
+        );
+        assert!(!needs_rescan(&cache(Some(now), false, false), now), "fresh");
+        assert!(
+            needs_rescan(&cache(Some(old), false, false), now),
+            "5 s old"
+        );
+        assert!(needs_rescan(&cache(Some(now), false, true), now), "stale");
+        assert!(
+            !needs_rescan(&cache(Some(old), true, true), now),
+            "scanning"
+        );
+    }
+
+    #[test]
+    fn badge_map_patches_add_and_remove_one_download() {
+        let map = added(&IdMap::new(), "7", Some("s1"));
+        let map = added(&map, "7", Some("s2"));
+        assert_eq!(
+            map["7"],
+            vec![Some("s1".to_string()), Some("s2".to_string())]
+        );
+        let map = removed(&map, "7", Some("s1"));
+        assert_eq!(map["7"], vec![Some("s2".to_string())]);
+        // Another server's copy, or an unknown id, is left alone.
+        assert_eq!(removed(&map, "7", Some("s3")), map);
+        assert_eq!(removed(&map, "8", None), map);
+        assert!(removed(&map, "7", Some("s2")).is_empty());
     }
 }
