@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [1.42.3] — 2026-12-24
+
+### Fixed
+- Typing works again in Game Mode, in Search, the Kitsu login and every other text field, when the app is started more than once in a session
+
 ## [1.42.2] — 2026-12-24
 
 ### Fixed
