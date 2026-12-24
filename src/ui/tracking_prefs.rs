@@ -36,6 +36,7 @@ pub fn page(_parent: &gtk::Widget) -> adw::PreferencesPage {
             .spacing(6)
             .valign(gtk::Align::Center)
             .build();
+        attach_vertical_row_step(&suffix);
         row.add_suffix(&suffix);
         refresh_row(&row, &suffix, id);
         services.add(&row);
@@ -169,6 +170,46 @@ pub fn page(_parent: &gtk::Widget) -> adw::PreferencesPage {
 /// The "Send updates" choices, in the combo's order (0: only when quitting).
 const SYNC_MINUTES: [u32; 5] = [5, 15, 30, 60, 0];
 
+/// Keeps keyboard Up/Down inside a service row's suffix from detouring
+/// sideways onto its sibling control when leaving the group's first/last row.
+fn attach_vertical_row_step(suffix: &gtk::Box) {
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(glib::clone!(
+        #[weak]
+        suffix,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_, key, _, modifiers| {
+            if modifiers.intersects(
+                gtk::gdk::ModifierType::CONTROL_MASK
+                    | gtk::gdk::ModifierType::ALT_MASK
+                    | gtk::gdk::ModifierType::SUPER_MASK,
+            ) {
+                return glib::Propagation::Proceed;
+            }
+            let direction = match key {
+                gtk::gdk::Key::Up | gtk::gdk::Key::KP_Up => gtk::DirectionType::Up,
+                gtk::gdk::Key::Down | gtk::gdk::Key::KP_Down => gtk::DirectionType::Down,
+                _ => return glib::Propagation::Proceed,
+            };
+            let Some(window) = suffix.root().and_downcast::<gtk::Window>() else {
+                return glib::Propagation::Proceed;
+            };
+            let Some(focus) = gtk::prelude::GtkWindowExt::focus(&window) else {
+                return glib::Propagation::Proceed;
+            };
+            let scope = window
+                .downcast_ref::<adw::ApplicationWindow>()
+                .and_then(|win| win.visible_dialog())
+                .map(|dialog| dialog.upcast::<gtk::Widget>())
+                .unwrap_or_else(|| window.clone().upcast());
+            super::gamepad::child_focus_skip_same_row(&scope, &window, &focus, direction);
+            glib::Propagation::Stop
+        }
+    ));
+    suffix.add_controller(keys);
+}
+
 /// Shows the notice on the main window, like the update and sleep timer ones.
 fn toast(message: &str) {
     tracker::toast(message);
@@ -220,9 +261,14 @@ fn refresh_row(row: &adw::ActionRow, suffix: &gtk::Box, id: ServiceId) {
         ));
         suffix.append(&switch);
         suffix.append(&log_out);
-        row.set_activatable_widget(Some(&switch));
+        // Keep the row non-focusable and non-activatable: with both a Switch
+        // and a Log Out button in the suffix, activatable_widget(Some(&switch))
+        // traps focus in GTK4, and leaving the row focusable adds a dead stop.
+        row.set_focusable(false);
+        row.set_activatable(false);
         return;
     }
+    row.set_focusable(true);
     let log_in = gtk::Button::builder()
         .label("Log In")
         .valign(gtk::Align::Center)

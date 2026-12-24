@@ -192,7 +192,9 @@ gridview > child:focus-visible .card {
 }
 .card-button:focus-visible .card-title,
 gridview > child:focus-visible .card-title { color: @accent_color; }
-row:focus-visible { outline: 3px solid @accent_color; outline-offset: -3px; }
+row:focus:focus-visible,
+row.entry:focus-visible { outline: 3px solid @accent_color; outline-offset: -3px; }
+switch:focus:focus-visible { outline: 3px solid @accent_color; outline-offset: 2px; }
 /* Player controls mode (controller on the OSD bar): the focused button is
    filled and ringed, unmistakable over any picture. */
 .player-bar.controls-mode button.osd-button:focus-visible {
