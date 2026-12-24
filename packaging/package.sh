@@ -94,8 +94,9 @@ write_needs() {
     max_ver GLIBCXX "$@" >"$lib/fallback/libstdc++.needs"
 }
 # lib_paths drops what ldd can't find, which would ship a package that starts
-# nowhere (e.g. a libmpv linked against since-replaced sonames).
-if missing="$(ldd "$BIN" | grep 'not found')"; then
+# nowhere (e.g. a libmpv linked against since-replaced sonames). Checked on the
+# staged copy, whose rpath reaches our libmpv; $BIN's only finds a system one.
+if missing="$(ldd "$archive_root/bin/embyclientplus-bin" | grep 'not found')"; then
     echo "error: $BIN needs libraries this system doesn't have; rebuild libmpv (scripts/build-libmpv.sh):" >&2
     echo "$missing" >&2
     exit 1
