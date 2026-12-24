@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [1.42.1] — 2026-12-24
+
+### Fixed
+- Tapping the touchscreen no longer crashes the app
+- Pressing A on a text field such as Kitsu login in Game Mode now opens Steam's on-screen keyboard even when the session skips the usual SDL flag or focus sits on the entry row
+- Opening the Kitsu login dialog now focuses the email field and opens Steam's on-screen keyboard in Game Mode so typing works on a fresh start
+- Moving controller focus across "Sync whole library to Trakt" now takes a single step instead of catching on the button stop
+
 ## [1.42.0] — 2026-12-23
 
 ### Added

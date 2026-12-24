@@ -192,8 +192,7 @@ pub fn attach(widget: &impl IsA<gtk::Widget>) {
         let state = state.clone();
         move |gesture, x, y| {
             stop_momentum();
-            let mut st = state.borrow_mut();
-            *st = Drag::default();
+            // Deny before borrowing: set_state emits drag-end synchronously.
             if gesture
                 .current_event_device()
                 .is_some_and(|d| d.source() == gdk::InputSource::Touchscreen)
@@ -201,93 +200,118 @@ pub fn attach(widget: &impl IsA<gtk::Widget>) {
                 gesture.set_state(gtk::EventSequenceState::Denied);
                 return;
             }
+            *state.borrow_mut() = Drag::default();
             let Some(root) = gesture.widget() else { return };
             let Some(picked) = root.pick(x, y, gtk::PickFlags::DEFAULT) else {
                 return;
             };
             attach_popovers_around(&picked);
-            st.picked = Some(picked.downgrade());
+            let picked_weak = picked.downgrade();
             let mut chain = Vec::new();
             let mut current = Some(picked);
+            let mut owned = false;
             while let Some(widget) = current {
                 if owns_drag(&widget) {
-                    return;
+                    owned = true;
+                    break;
                 }
                 if let Some(scroller) = widget.downcast_ref::<gtk::ScrolledWindow>() {
                     chain.push(scroller.clone());
                 }
                 current = widget.parent();
             }
-            st.chain = chain;
-            st.tracking = true;
+            let mut st = state.borrow_mut();
+            st.picked = Some(picked_weak);
+            if !owned {
+                st.chain = chain;
+                st.tracking = true;
+            }
         }
     });
 
     drag.connect_drag_update({
         let state = state.clone();
         move |gesture, dx, dy| {
-            let mut st = state.borrow_mut();
-            if !st.tracking || st.declined {
-                return;
-            }
-            if st.scroller.is_none() {
-                if dx.abs().max(dy.abs()) < DRAG_THRESHOLD {
+            let (scroller, axis, value, claimed_now) = {
+                let mut st = state.borrow_mut();
+                if !st.tracking || st.declined {
                     return;
                 }
-                let axis = choose_axis(dx, dy);
-                let found = st
-                    .chain
-                    .iter()
-                    .find(|s| can_scroll(&adjustment(s, axis)))
-                    .cloned();
-                let Some(scroller) = found else {
-                    st.declined = true;
+                let mut claimed_now = false;
+                if st.scroller.is_none() {
+                    if dx.abs().max(dy.abs()) < DRAG_THRESHOLD {
+                        return;
+                    }
+                    let axis = choose_axis(dx, dy);
+                    let found = st
+                        .chain
+                        .iter()
+                        .find(|s| can_scroll(&adjustment(s, axis)))
+                        .cloned();
+                    let Some(scroller) = found else {
+                        st.declined = true;
+                        return;
+                    };
+                    st.start = adjustment(&scroller, axis).value();
+                    st.scroller = Some((scroller, axis));
+                    claimed_now = true;
+                }
+                let Some((scroller, axis)) = st.scroller.clone() else {
                     return;
                 };
+                let offset = match axis {
+                    Axis::Horizontal => dx,
+                    Axis::Vertical => dy,
+                };
+                let now = glib::monotonic_time();
+                st.samples.push_back((now, offset));
+                while st
+                    .samples
+                    .front()
+                    .is_some_and(|(t, _)| now - t > SAMPLE_KEEP_US)
+                {
+                    st.samples.pop_front();
+                }
+                (scroller, axis, st.start - offset, claimed_now)
+            };
+            if claimed_now {
+                // Outside the borrow: set_state can emit cancel/drag-end synchronously.
                 gesture.set_state(gtk::EventSequenceState::Claimed);
+                if state.borrow().scroller.is_none() {
+                    return;
+                }
                 scroller.set_cursor_from_name(Some("grabbing"));
-                st.start = adjustment(&scroller, axis).value();
-                st.scroller = Some((scroller, axis));
             }
-            let Some((scroller, axis)) = st.scroller.clone() else {
-                return;
-            };
-            let offset = match axis {
-                Axis::Horizontal => dx,
-                Axis::Vertical => dy,
-            };
-            adjustment(&scroller, axis).set_value(st.start - offset);
-            let now = glib::monotonic_time();
-            st.samples.push_back((now, offset));
-            while st
-                .samples
-                .front()
-                .is_some_and(|(t, _)| now - t > SAMPLE_KEEP_US)
-            {
-                st.samples.pop_front();
-            }
+            adjustment(&scroller, axis).set_value(value);
         }
     });
 
     drag.connect_drag_end({
         let state = state.clone();
         move |_, _, _| {
-            let mut st = state.borrow_mut();
+            let (picked, ended) = {
+                let mut st = state.borrow_mut();
+                let picked = st.picked.take();
+                let ended = st.scroller.take().map(|(scroller, axis)| {
+                    let samples: Vec<(i64, f64)> = st.samples.drain(..).collect();
+                    st.tracking = false;
+                    (scroller, axis, samples)
+                });
+                (picked, ended)
+            };
             // A click may have just built a popover: hook it before it shows.
-            if let Some(picked) = st.picked.take() {
+            if let Some(picked) = picked {
                 glib::idle_add_local_once(move || {
                     if let Some(widget) = picked.upgrade() {
                         attach_popovers_around(&widget);
                     }
                 });
             }
-            let Some((scroller, axis)) = st.scroller.take() else {
+            let Some((scroller, axis, samples)) = ended else {
                 return;
             };
             scroller.set_cursor(None::<&gdk::Cursor>);
-            let samples: Vec<(i64, f64)> = st.samples.drain(..).collect();
             let velocity = release_velocity(&samples, glib::monotonic_time());
-            st.tracking = false;
             if velocity.abs() > FLING_MIN_VELOCITY {
                 start_momentum(&scroller, axis, velocity);
             }
@@ -297,11 +321,15 @@ pub fn attach(widget: &impl IsA<gtk::Widget>) {
     drag.connect_cancel({
         let state = state.clone();
         move |_, _| {
-            let mut st = state.borrow_mut();
-            if let Some((scroller, _)) = st.scroller.take() {
+            let scroller = {
+                let mut st = state.borrow_mut();
+                let scroller = st.scroller.take().map(|(scroller, _)| scroller);
+                *st = Drag::default();
+                scroller
+            };
+            if let Some(scroller) = scroller {
                 scroller.set_cursor(None::<&gdk::Cursor>);
             }
-            *st = Drag::default();
         }
     });
 

@@ -266,9 +266,20 @@ fn library_sync_row(group: &adw::PreferencesGroup) -> adw::ActionRow {
     let button = gtk::Button::builder()
         .label("Sync")
         .valign(gtk::Align::Center)
+        // Single focus stop on the row so controller navigation steps cleanly past it.
+        .focusable(false)
         .build();
     row.add_suffix(&button);
-    row.set_activatable_widget(Some(&button));
+    row.set_activatable(true);
+    row.connect_activated(glib::clone!(
+        #[weak]
+        button,
+        move |_| {
+            if button.is_sensitive() {
+                button.emit_clicked();
+            }
+        }
+    ));
     button.connect_clicked(glib::clone!(
         #[weak]
         row,
@@ -466,6 +477,22 @@ fn ask_kitsu(anchor: &gtk::Button, row: &adw::ActionRow, suffix: &gtk::Box) {
     });
     password.connect_entry_activated(move |_| apply());
     dialog.present(Some(anchor));
+    user.grab_focus();
+    // Match Search: send steam://open/keyboard once the dialog has settled so
+    // Game Mode routes OSK typing here even before Search has been used.
+    if crate::osk::available()
+        && let Some(window) = anchor.root().and_downcast::<adw::ApplicationWindow>()
+    {
+        let window = window.downgrade();
+        let dialog = dialog.downgrade();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+            if let Some(window) = window.upgrade()
+                && dialog.upgrade().is_some_and(|d| d.is_mapped())
+            {
+                super::gamepad::open_keyboard_for_focus(&window);
+            }
+        });
+    }
 }
 
 /// Trakt shows a code to enter on its site; the login polls until it's used.
