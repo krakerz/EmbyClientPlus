@@ -81,6 +81,7 @@ meson_options=(
     -Djavascript=disabled
     -Dlua=disabled
     -Dcdda=disabled
+    -Ddvda=disabled
     -Ddvdnav=disabled
     -Dlibbluray=disabled
     -Dlibarchive=disabled

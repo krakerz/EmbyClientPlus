@@ -348,7 +348,11 @@ jobs:
     needs: probe-macos
     # Runs when the probe is skipped (normal builds) or missed; skips if the
     # probe failed/was cancelled so retry-runner-capacity.yml re-runs just it.
-    if: ${{ success() && (inputs.platform == 'all' || inputs.platform == 'macos') && needs.probe-macos.outputs.cache-hit != 'true' }}
+    # Not success(): that is false after a skipped probe, so PRs built no macOS.
+    if: >-
+      ${{ !cancelled() && (inputs.platform == 'all' || inputs.platform == 'macos') &&
+          (needs.probe-macos.result == 'skipped' ||
+           (needs.probe-macos.result == 'success' && needs.probe-macos.outputs.cache-hit != 'true')) }}
     # macos-14 is retired: jobs on it are cancelled before they start
     # ("The configuration 'macos-14-arm64-us-default' is not supported").
     runs-on: macos-15
