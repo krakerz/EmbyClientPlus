@@ -1,15 +1,18 @@
 pub mod auth;
 pub mod browse;
 pub mod library;
+pub mod live;
 pub mod models;
 pub mod playback_info;
 pub mod playlists;
+pub mod plugins;
 pub mod sessions;
 pub mod trickplay;
 pub mod user;
 
-use anyhow::{Context, Result};
-use reqwest::header::{HeaderMap, HeaderValue};
+use anyhow::{Context, Result, bail};
+use reqwest::header::{self, HeaderMap, HeaderValue};
+use tokio_tungstenite::tungstenite::handshake::{client::generate_key, derive_accept_key};
 
 const CLIENT_NAME: &str = crate::APP_NAME;
 
@@ -114,6 +117,45 @@ impl EmbyClient {
     /// Absolute URL for a server path.
     pub fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
+    }
+
+    /// Opens Emby's websocket at `path` on this client's own connection, so
+    /// TLS, proxies and redirects are those of every other request.
+    /// The token is in the URL: errors never carry it.
+    pub(super) async fn open_socket(&self, path: &str) -> Result<reqwest::Upgraded> {
+        let token = self
+            .access_token
+            .as_deref()
+            .context("cannot open the websocket before authentication")?;
+        let key = generate_key();
+        let response = self
+            .http
+            .get(self.url(path))
+            .query(&[("api_key", token), ("deviceId", &self.device_id)])
+            .headers(self.headers()?)
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, &key)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("GET {path} failed"))?;
+        let status = response.status();
+        if status != reqwest::StatusCode::SWITCHING_PROTOCOLS {
+            return Err(live::NotSwitched(status).into());
+        }
+        let accept = response.headers().get(header::SEC_WEBSOCKET_ACCEPT);
+        if accept.and_then(|value| value.to_str().ok())
+            != Some(derive_accept_key(key.as_bytes()).as_str())
+        {
+            bail!("the server sent a wrong websocket accept key");
+        }
+        response
+            .upgrade()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("upgrading {path} failed"))
     }
 
     /// The `X-Emby-Authorization` header Emby expects on every request,

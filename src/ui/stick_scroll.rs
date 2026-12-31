@@ -67,7 +67,8 @@ fn scroll(window: &gtk::Widget, x: f64, y: f64, seconds: f64) {
         moved |= nudge(&adjustment, curve(x) * ROW_SPEED * speed);
     }
     if y != 0.0
-        && let Some(adjustment) = scrollable(&focus, gtk::Orientation::Vertical)
+        && let Some(adjustment) =
+            scrollable(&focus, gtk::Orientation::Vertical).or_else(|| dialog_text(&focus))
     {
         // Stick up scrolls up.
         moved |= nudge(&adjustment, -curve(y) * PAGE_SPEED * speed);
@@ -75,6 +76,27 @@ fn scroll(window: &gtk::Widget, x: f64, y: f64, seconds: f64) {
     if moved {
         SCROLLED.set(true);
     }
+}
+
+/// The scroller in the dialog around `widget`, if it has room. An alert's
+/// buttons are outside the one with its text.
+fn dialog_text(widget: &gtk::Widget) -> Option<gtk::Adjustment> {
+    let dialog = widget.ancestor(adw::Dialog::static_type())?;
+    let mut text = None;
+    visit(&dialog, &mut |widget| {
+        if text.is_none()
+            && let Some(scroller) = widget.downcast_ref::<gtk::ScrolledWindow>()
+        {
+            text = room(&scroller.vadjustment());
+        }
+    });
+    text
+}
+
+/// `adjustment`, if there's something to scroll.
+fn room(adjustment: &gtk::Adjustment) -> Option<gtk::Adjustment> {
+    let length = adjustment.upper() - adjustment.lower();
+    (length > adjustment.page_size() + 1.0).then(|| adjustment.clone())
 }
 
 /// The nearest scroller around `widget` with room to scroll that way.
@@ -85,7 +107,7 @@ fn scrollable(widget: &gtk::Widget, orientation: gtk::Orientation) -> Option<gtk
             gtk::Orientation::Horizontal => scroller.hadjustment(),
             _ => scroller.vadjustment(),
         };
-        if adjustment.upper() - adjustment.lower() > adjustment.page_size() + 1.0 {
+        if let Some(adjustment) = room(&adjustment) {
             return Some(adjustment);
         }
         current = scroller

@@ -142,6 +142,13 @@ button.menu-row:focus-visible {
     padding: 12px 18px;
     border-radius: 999px;
 }
+.player-notice {
+    padding: 10px 16px;
+    border-radius: 14px;
+}
+.player-notice.brief {
+    border-radius: 999px;
+}
 .up-next {
     padding: 12px;
     border-radius: 14px;
@@ -744,6 +751,10 @@ fn show_main(state: &Rc<State>, mut session: Session) {
         move |_| {
             if let Some(state) = state.upgrade() {
                 state.refresh_legend();
+                let ui = state.ui.borrow().clone();
+                if let Some(ui) = ui.filter(|ui| !ui.player_visible()) {
+                    ui.live().player_closed(&ui);
+                }
                 if state
                     .ui
                     .borrow()
@@ -832,6 +843,7 @@ fn on_logged_in(state: &Rc<State>, logged_in: LoggedIn) {
 fn logout(state: &Rc<State>, expired: bool) {
     let Some(ui) = state.ui.take() else { return };
     ui.stop_playback();
+    ui.live().stop();
     crate::ui::downloads::sign_out(&ui);
     crate::account::sign_out();
     if !expired {
