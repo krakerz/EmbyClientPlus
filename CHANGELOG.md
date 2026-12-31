@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [1.43.0] — 2026-12-30
+
+### Added
+- Messages the server's admin sends from the Emby dashboard now show in the app
+- While watching, a message shows as a small notice at the top right for a moment; open the player controls to read it there
+
+### Fixed
+- The controller's right stick now scrolls the text of a dialog too long for the screen
+
 ## [1.42.3] — 2026-12-24
 
 ### Fixed

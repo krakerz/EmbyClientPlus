@@ -10,6 +10,7 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 
 use super::player_menu::{self, Closed, MenuPanel, check_icon, menu_row};
+use super::player_notice::{Notice, PlayerNotice};
 use super::{format_timestamp, images};
 use crate::emby::EmbyClient;
 use crate::emby::models::BaseItem;
@@ -269,6 +270,7 @@ struct Inner {
 
 struct Osd {
     top: gtk::Revealer,
+    notice: PlayerNotice,
     /// Top right: where the video comes from, when it isn't streamed.
     origin: gtk::Box,
     origin_icon: gtk::Image,
@@ -429,6 +431,21 @@ impl PlayerPage {
 
     pub fn refresh_hints(&self) {
         self.inner.osd.refresh_hints();
+    }
+
+    /// Shows `notice` over the video.
+    pub fn notify(&self, notice: Notice) {
+        let osd = &self.inner.osd;
+        if osd.top.reveals_child() {
+            // The height may not have been known when the controls came up.
+            osd.notice.controls(Some(osd.top.height()));
+        }
+        osd.notice.push(notice);
+    }
+
+    /// The notices never seen in their card; also clears the notice.
+    pub fn take_unseen(&self) -> Vec<Notice> {
+        self.inner.osd.notice.take_unseen()
     }
 
     /// Runs a player-context controller action.
@@ -1013,6 +1030,10 @@ impl Osd {
         overlay.add_overlay(&bottom);
         overlay.add_overlay(&skip);
         overlay.add_overlay(&up_next);
+        let notice = PlayerNotice::new();
+        // The controls start revealed; their height isn't known yet.
+        notice.controls(Some(0));
+        overlay.add_overlay(notice.widget());
 
         let volume_osd_icon = gtk::Image::builder()
             .icon_name(crate::ui::icons::VOLUME)
@@ -1050,6 +1071,7 @@ impl Osd {
 
         let osd = Osd {
             top,
+            notice,
             origin,
             origin_icon,
             origin_label,
@@ -2688,6 +2710,7 @@ impl Inner {
         }
         self.osd.refresh_hints();
         self.osd.top.set_reveal_child(true);
+        self.osd.notice.controls(Some(self.osd.top.height()));
         self.osd.bottom.set_reveal_child(true);
         self.page.set_cursor(None::<&gdk::Cursor>);
         if let Some(timer) = self.hide_timer.take() {
@@ -2720,6 +2743,7 @@ impl Inner {
             timer.remove();
         }
         self.osd.top.set_reveal_child(false);
+        self.osd.notice.controls(None);
         self.osd.bottom.set_reveal_child(false);
         self.page.set_cursor_from_name(Some("none"));
         tracing::info!("player: controls hidden");

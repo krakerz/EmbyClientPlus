@@ -20,10 +20,12 @@ pub(crate) mod images;
 mod legend;
 mod library;
 mod library_page;
+mod live;
 pub mod login;
 mod marquee;
 mod music;
 mod player_menu;
+mod player_notice;
 pub mod player_page;
 mod playlists;
 mod preferences;
@@ -113,6 +115,7 @@ struct Inner {
     playing_link: Cell<bool>,
     /// Reveals and focuses Home's search box.
     search_starter: RefCell<Option<Rc<dyn Fn()>>>,
+    live: live::Live,
     on_logout: Box<dyn Fn(bool)>,
 }
 
@@ -144,6 +147,7 @@ impl Ui {
                 reloaders: RefCell::new(Vec::new()),
                 playing_link: Cell::new(false),
                 search_starter: RefCell::new(None),
+                live: live::Live::default(),
                 on_logout: Box::new(on_logout),
             }),
         };
@@ -182,6 +186,7 @@ impl Ui {
         ui.inner.root.set_content(Some(&ui.inner.nav));
         let panel = music::attach(&ui, &ui.inner.music, &ui.inner.root);
         ui.inner.music_panel.replace(Some(panel));
+        ui.inner.live.start(&ui);
         ui
     }
 
@@ -242,6 +247,11 @@ impl Ui {
         } else {
             self.toast(&format!("{context}: {error}"));
         }
+    }
+
+    /// The server's live link: messages and what its plugins offer.
+    pub fn live(&self) -> &live::Live {
+        &self.inner.live
     }
 
     pub fn logout(&self) {

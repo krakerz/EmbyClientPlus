@@ -35,6 +35,7 @@ pub const CHAPTER_PREVIOUS: &str = "ecp-chapter-previous-symbolic";
 pub const CHAPTER_NEXT: &str = "ecp-chapter-next-symbolic";
 pub const VOLUME: &str = "ecp-volume-symbolic";
 pub const MUTED: &str = "ecp-muted-symbolic";
+pub const MESSAGES: &str = "ecp-messages-symbolic";
 pub const AUDIO: &str = "ecp-audio-symbolic";
 pub const SUBTITLES: &str = "ecp-subtitles-symbolic";
 pub const QUALITY: &str = "ecp-quality-symbolic";

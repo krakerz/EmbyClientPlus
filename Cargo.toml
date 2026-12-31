@@ -1,6 +1,6 @@
 [package]
 name = "embyclientplus"
-version = "1.42.3"
+version = "1.43.0"
 edition = "2024"
 description = "Native Emby client with SVP frame interpolation"
 license = "GPL-3.0-or-later"
@@ -33,6 +33,9 @@ toml = "1.1.5"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+# Emby's websocket, on reqwest's own connection (src/emby/live.rs).
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 sha2 = "0.11.1"
 ed25519-dalek = "3.0.0"
 

@@ -40,6 +40,7 @@ Emby's official desktop apps either wrap a web view or lack VapourSynth support 
 
 ### Desktop & Steam Game Mode
 - **Controller & Steam Deck:** everything works with a gamepad, with on-screen hints and remappable buttons; Steam library artwork included.
+- **Server messages:** messages the server's admin sends from the Emby dashboard show in the app, and while watching as a small notice over the video.
 - **Also:** standalone player for local files and links (`--player`), automatic Do Not Disturb during playback on Linux, UI size 50–200%, light/dark theme, own `mpv.conf`, YouTube trailers (`yt-dlp`), self-updates.
 
 ## Dependencies

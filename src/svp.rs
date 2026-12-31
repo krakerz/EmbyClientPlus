@@ -879,16 +879,27 @@ mod tests {
             .spawn()
             .expect("spawn sleep");
         assert!(child.try_wait().unwrap().is_none());
+        // SIGKILL, not SIGABRT: a core dump keeps the child alive for a while.
         // SAFETY: signal to the child we just spawned.
-        unsafe { libc::kill(child.id() as i32, libc::SIGABRT) };
+        unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
+        let deadline = Instant::now() + Duration::from_secs(10);
         // Zombie until reaped.
-        std::thread::sleep(Duration::from_millis(200));
         #[cfg(target_os = "linux")]
-        {
+        loop {
             let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
-            assert_eq!(proc_state(&stat), Some('Z'));
+            if proc_state(&stat) == Some('Z') {
+                break;
+            }
+            assert!(Instant::now() < deadline, "not a zombie: {stat}");
+            std::thread::sleep(Duration::from_millis(10));
         }
-        let status = child.try_wait().unwrap().expect("exited");
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the killed child never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert!(!status.success());
     }
 }

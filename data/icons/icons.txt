@@ -21,6 +21,7 @@ ecp-skip-forward-symbolic       skip-forward
 ecp-skip-back-symbolic          skip-back
 ecp-volume-symbolic             volume-2
 ecp-muted-symbolic              volume-x
+ecp-messages-symbolic           message-square
 ecp-audio-symbolic              audio-lines
 ecp-subtitles-symbolic          captions
 ecp-quality-symbolic            sliders-horizontal
